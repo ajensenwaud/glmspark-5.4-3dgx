@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bizuayeu <30091157+Bizuayeu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:02:25 +0900
+Subject: [PATCH] glm: the loop's two device checks are listed among those that
+ open their own communicator
+
+---
+ zig/nccl_auth_host.zig | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/zig/nccl_auth_host.zig b/zig/nccl_auth_host.zig
+index f2639d089..b92d0d0b9 100644
+--- a/zig/nccl_auth_host.zig
++++ b/zig/nccl_auth_host.zig
+@@ -91,6 +91,8 @@ const allowed = [_]Site{
+     .{ .path = "zig/tests/cuda/glm_split_tests.zig", .func = "splitCheck", .why = .unauthenticated },
+     .{ .path = "zig/tests/cuda/glm_cap_tests.zig", .func = "capCheck", .why = .unauthenticated },
+     .{ .path = "zig/tests/cuda/glm_loop_tests.zig", .func = "run", .why = .unauthenticated },
++    .{ .path = "zig/tests/cuda/glm_loop_tests.zig", .func = "resumeRun", .why = .unauthenticated },
++    .{ .path = "zig/tests/cuda/glm_loop_tests.zig", .func = "streamsRun", .why = .unauthenticated },
+     .{ .path = "zig/tests/cuda/glm_multifill_check.zig", .func = "multifillCheck", .why = .unauthenticated },
+     .{ .path = "zig/tests/cuda/glm_mtp_shared_tests.zig", .func = "run", .why = .unauthenticated },
+ };
+-- 
+2.53.0
+

@@ -1,0 +1,608 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:41:31 +1100
+Subject: [PATCH] glm: serve GLM-5.4's EXL3 pack on three ranks
+
+Its dense layers are EXL3 too. Each rank now takes whole 128-column
+blocks of them, so every stored bit is kept. Text only, no drafts.
+---
+ zig/src/core/profile.zig                     |  2 +-
+ zig/src/families/glm/cuda.zig                |  2 +
+ zig/src/families/glm/cuda_dsa_load.zig       |  9 +--
+ zig/src/families/glm/cuda_exl3.zig           | 19 +++++-
+ zig/src/families/glm/cuda_exl3_mul1_test.zig |  4 +-
+ zig/src/families/glm/cuda_mul1.zig           | 12 +++-
+ zig/src/families/glm/cuda_mul1_load.zig      | 40 ++++++++++--
+ zig/src/families/glm/cuda_mul1_load_test.zig | 53 ++++++++++++++++
+ zig/src/families/glm/cuda_mul1_test.zig      | 26 ++++++++
+ zig/src/families/glm/cuda_native_loop.zig    | 64 ++++++++++++++++++++
+ zig/src/families/glm/cuda_proj.zig           |  6 +-
+ zig/src/families/glm/cuda_shard.zig          |  2 +-
+ zig/src/families/glm/cuda_weights.zig        | 15 ++---
+ zig/src/native/cuda_families.zig             |  2 +-
+ zig/src/native/cuda_launch.zig               |  3 +-
+ zig/src/native/cuda_open.zig                 |  4 --
+ zig/src/native/cuda_open_refusal_test.zig    | 16 ++---
+ 17 files changed, 236 insertions(+), 43 deletions(-)
+ create mode 100644 zig/src/families/glm/cuda_native_loop.zig
+
+diff --git a/zig/src/core/profile.zig b/zig/src/core/profile.zig
+index 6267fd064..103594f33 100644
+--- a/zig/src/core/profile.zig
++++ b/zig/src/core/profile.zig
+@@ -213,7 +213,7 @@ const qwen4_scopes: []const Scope = &.{ .{ .backend = "cuda", .families = qwen4_
+ /// GLM-5.3-Flash and full GLM-5.3 on the one GLM CUDA engine.
+ const glm: []const []const u8 = &.{ "glm5_next", "glm_moe_dsa" };
+ /// The CUDA families whose host prompt cache the generic CUDA host builds (cuda_keep_others_test.zig checks the list).
+-pub const cuda_cache: []const []const u8 = &.{ "nemotron_h", "nemotron_h_omni", "nemo_speechlm", "glm5_next", "glm_moe_dsa", "minimax_m3_vl", "qwen3_5", "qwen3_5_moe", "sensenova_loop", "qwen4_exp", "kolibri1", "gemma4", "gemma4_unified", "spark2_5", "dory", "lfm2_moe", "muse_spark", "hy_v4_flash", "bailing_hybrid", "ricursive", "inkling2_loop", "lfm3", "ernie5_5_moe", "nanbeige", "muse_glimmer" };
++pub const cuda_cache: []const []const u8 = &.{ "nemotron_h", "nemotron_h_omni", "nemo_speechlm", "glm5_next", "glm_moe_dsa", "glm_loop", "minimax_m3_vl", "qwen3_5", "qwen3_5_moe", "sensenova_loop", "qwen4_exp", "kolibri1", "gemma4", "gemma4_unified", "spark2_5", "dory", "lfm2_moe", "muse_spark", "hy_v4_flash", "bailing_hybrid", "ricursive", "inkling2_loop", "lfm3", "ernie5_5_moe", "nanbeige", "muse_glimmer" };
+ 
+ pub const entries = [_]Entry{
+     .{ .id = .TF_CUDA_ROUND_TRACE, .families = &.{"qwen3_5"}, .class = .debug, .syntax = .one, .report_values = &.{"1"}, .effect = "Record complete CUDA round attribution in an instrumentation build", .evidence = "Default compiled out; device measurement pending" },
+diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
+index abae6f92e..72d13ae34 100644
+--- a/zig/src/families/glm/cuda.zig
++++ b/zig/src/families/glm/cuda.zig
+@@ -61,6 +61,7 @@ pub const lane_costs = @import("cuda_lane_costs.zig");
+ pub const native = @import("cuda_native.zig");
+ pub const tfq6 = @import("cuda_tfq6.zig");
+ pub const native_dsa = @import("cuda_native_dsa.zig"); // full GLM-5.3 (glm_moe_dsa)
++pub const native_loop = @import("cuda_native_loop.zig"); // GLM-5.4 (glm_loop), text
+ pub const snapshots = @import("cuda_snapshots.zig");
+ pub const kv_host = @import("cuda_kv_host.zig");
+ pub const pdl = @import("cuda_pdl.zig");
+@@ -169,6 +170,7 @@ test {
+     _ = @import("cuda_zero_budget_test.zig");
+     _ = native;
+     _ = native_dsa;
++    _ = native_loop;
+     _ = @import("cuda_engine_shares.zig");
+     _ = @import("cuda_qpack.zig");
+     _ = share;
+diff --git a/zig/src/families/glm/cuda_dsa_load.zig b/zig/src/families/glm/cuda_dsa_load.zig
+index cdf808bf2..4df851097 100644
+--- a/zig/src/families/glm/cuda_dsa_load.zig
++++ b/zig/src/families/glm/cuda_dsa_load.zig
+@@ -51,13 +51,13 @@ pub fn dsa(L: anytype, i: u32) !dsa_block.Layer {
+     const ps: ?shard.Span = if (columns) try shard.Share.outputColumns(c.q_lora + c.latentRow(), L.w.share.rank, L.w.share.world) else null;
+     var proj_parts: [2]formats.Part = undefined;
+     const proj_count = projectionParts(ps, c.q_lora, &proj_parts);
+-    const proj = if (c.exl3_mul1 and ps == null) try mul1.pair(L, "layers.{d}.self_attn.q_a_proj", "layers.{d}.self_attn.kv_a_proj_with_mqa", .{i}, c.hidden, c.q_lora, c.kv_lora) else try formats.cutProj(L, L.prefix, i, proj_parts[0..proj_count], if (ps != null) split_wants else wants, "layers.{d}.dsa.proj");
++    const proj = if (c.exl3_mul1 and ps == null) try mul1.pair(L, "layers.{d}.self_attn.q_a_proj", "layers.{d}.self_attn.kv_a_proj_with_mqa", .{i}, c.hidden, c.q_lora, c.latentRow()) else try formats.cutProj(L, L.prefix, i, proj_parts[0..proj_count], if (ps != null) split_wants else wants, "layers.{d}.dsa.proj");
+     try L.whole(try L.get("layers.{d}.self_attn.q_a_layernorm.weight", .{i}), .bf16);
+     const q_norm = try L.put("layers.{d}.dsa.q_norm", .{i});
+     try L.whole(try L.get("layers.{d}.self_attn.kv_a_layernorm.weight", .{i}), .bf16);
+     const kv_norm = try L.put("layers.{d}.dsa.kv_norm", .{i});
+     const qh = qk + c.rope; // a q head's rows: its latent-path dims, then its roped ones
+-    const q_b: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.single(L, "layers.{d}.self_attn.q_b_proj", .{i}, c.q_lora, c.mla_heads * qh) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "self_attn.q_b_proj", .rows = .{ h.lo * qh, h.hi * qh } }}, wants, "layers.{d}.dsa.q_b");
++    const q_b: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.cut(L, "layers.{d}.self_attn.q_b_proj", .{i}, c.q_lora, c.mla_heads * qh, .{ .lo = 0, .hi = c.q_lora }, .{ .lo = h.lo * qh, .hi = h.hi * qh }) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "self_attn.q_b_proj", .rows = .{ h.lo * qh, h.hi * qh } }}, wants, "layers.{d}.dsa.q_b");
+     const kv_b = try L.get("layers.{d}.self_attn.kv_b_proj.weight", .{i});
+     const per = qk + c.v_dim; // a head's kv_b rows: its keys, then its values
+     const total = c.mla_heads * per;
+@@ -65,7 +65,7 @@ pub fn dsa(L: anytype, i: u32) !dsa_block.Layer {
+     const wk = try L.put("layers.{d}.dsa.absorb.wk", .{i});
+     for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per + qk, (head + 1) * per, total);
+     const wv = try L.put("layers.{d}.dsa.absorb.wv", .{i});
+-    const o: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.single(L, "layers.{d}.self_attn.o_proj", .{i}, c.mla_heads * c.v_dim, c.hidden) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "self_attn.o_proj", .cols = .{ h.lo * c.v_dim, h.hi * c.v_dim } }}, wants, "layers.{d}.dsa.o");
++    const o: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.cut(L, "layers.{d}.self_attn.o_proj", .{i}, c.mla_heads * c.v_dim, c.hidden, .{ .lo = h.lo * c.v_dim, .hi = h.hi * c.v_dim }, .{ .lo = 0, .hi = c.hidden }) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "self_attn.o_proj", .cols = .{ h.lo * c.v_dim, h.hi * c.v_dim } }}, wants, "layers.{d}.dsa.o");
+     const inv = try ropeInv(L);
+     return .{
+         .proj = proj,
+@@ -115,7 +115,8 @@ fn index(L: anytype, i: u32, mtp: bool, inv: u64) !dsa_block.Index {
+     // full GLM's wq_b stays whole: its gather would stage in the q rows ropeQueries still reads
+     const qs: ?shard.Span = if (L.w.share.dsa_columns and !mtp and !c.dsa) try shard.Share.outputColumns(c.i_heads * c.i_dim, L.w.share.rank, L.w.share.world) else null;
+     if (qs != null) try L.format("layers.{d}.self_attn.indexer.wq_b", .{i}, .bf16);
+-    const qb: projection.Proj = if (c.exl3_mul1 and qs == null) .{ .exl3 = try mul1.single(L, "layers.{d}.self_attn.indexer.wq_b", .{i}, c.q_lora, c.i_heads * c.i_dim) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "self_attn.indexer.wq_b", .rows = if (qs) |sp| .{ sp.lo, sp.hi } else null }}, if (qs != null) &.{.bf16} else iw, "layers.{d}.dsa.index.qb");
++    const packed_qb = c.exl3_mul1 and qs == null and try L.has("layers.{d}.self_attn.indexer.wq_b.trellis", .{i}); // GLM-5.4's is bf16
++    const qb: projection.Proj = if (packed_qb) .{ .exl3 = try mul1.single(L, "layers.{d}.self_attn.indexer.wq_b", .{i}, c.q_lora, c.i_heads * c.i_dim) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "self_attn.indexer.wq_b", .rows = if (qs) |sp| .{ sp.lo, sp.hi } else null }}, if (qs != null) &.{.bf16} else iw, "layers.{d}.dsa.index.qb");
+     try L.whole(try L.get("layers.{d}.self_attn.indexer.k_norm.weight", .{i}), .bf16);
+     const ln_w = try L.put("layers.{d}.dsa.index.ln_w", .{i});
+     try L.whole(try L.get("layers.{d}.self_attn.indexer.k_norm.bias", .{i}), .bf16);
+diff --git a/zig/src/families/glm/cuda_exl3.zig b/zig/src/families/glm/cuda_exl3.zig
+index 11e2004e8..489424d90 100644
+--- a/zig/src/families/glm/cuda_exl3.zig
++++ b/zig/src/families/glm/cuda_exl3.zig
+@@ -36,6 +36,13 @@ pub fn halves(last: usize) ?u32 {
+     return @intCast(k2);
+ }
+ 
++/// `halves` for codebook `book`: the grouped kernels decode mul1 at every half step too.
++pub fn halvesOf(last: usize, book: Codebook) ?u32 {
++    if (book != .mul1) return halves(last);
++    if (last % 8 != 0 or last / 8 < min_k2 or last / 8 > max_k2) return null;
++    return @intCast(last / 8);
++}
++
+ /// A JSON number as f64, or null.
+ fn number(v: std.json.Value) ?f64 {
+     return switch (v) {
+@@ -58,6 +65,8 @@ pub fn admit(gpa: std.mem.Allocator, config_json: []const u8, why: *modelopt.Why
+     };
+     const book = q.get("codebook") orelse std.json.Value{ .null = {} };
+     if (book == .string and std.mem.eql(u8, book.string, "mul1")) { // before its widths: 2.05 bpw is not the reason
++        const t = parsed.value.object.get("model_type") orelse std.json.Value{ .null = {} };
++        if (t == .string and std.mem.eql(u8, t.string, @import("config_loop.zig").model_type)) return; // GLM-5.4: text only
+         why.set("{s}", .{mul1_refusal});
+         return error.UnsupportedQuant;
+     }
+@@ -125,9 +134,13 @@ fn uniform(k2s: []const i32) u32 {
+ 
+ /// Why trellis `t` of a K x N projection is not one the kernels read, or null when it is.
+ pub fn refusal(t: core.checkpoint.Tensor, k: usize, n: usize) ?[]const u8 {
++    return refusalOf(t, k, n, .mcg);
++}
++
++fn refusalOf(t: core.checkpoint.Tensor, k: usize, n: usize, book: Codebook) ?[]const u8 {
+     if (t.dtype != .i16 or t.rank != 3) return "not an int16 trellis [K/16, N/16, 16 * bits]";
+     if (t.dim(0) != k / 16 or t.dim(1) != n / 16) return "its tiles do not cover the projection's K x N";
+-    if (halves(t.dim(2)) == null) return "a width other than 1 to 8 whole bits (16 to 128 int16 a tile)";
++    if (halvesOf(t.dim(2), book) == null) return "a width other than 1 to 8 whole bits (16 to 128 int16 a tile)";
+     if (t.bytes.len != t.numel() * 2) return "its bytes do not match its shape";
+     return null;
+ }
+@@ -169,11 +182,11 @@ pub fn loadAs(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut:
+         const mine = k2s[pi * count ..][0..count];
+         for (0..count, mine) |e, *k2| {
+             const t = try L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".trellis", .{ i, e });
+-            if (refusal(t, m.k, m.n)) |why| {
++            if (refusalOf(t, m.k, m.n, book)) |why| {
+                 std.log.err("{s}: {s} (shape {any}); GLM's CUDA experts read trellises of 1 to 8 bits", .{ L.last, why, t.shape[0..t.rank] });
+                 return error.UnreadableExl3;
+             }
+-            const h = halves(t.dim(2)).?;
++            const h = halvesOf(t.dim(2), book).?;
+             const tile = tileBytes(h);
+             const marker = (if (book == .mul1) L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".mul1", .{ i, e }) else L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".mcg", .{ i, e })) catch return error.UnreadableExl3;
+             if (marker.dtype != .i32 or marker.numel() != 1 or marker.bytes.len != 4 or
+diff --git a/zig/src/families/glm/cuda_exl3_mul1_test.zig b/zig/src/families/glm/cuda_exl3_mul1_test.zig
+index e2312cf39..997ff50ca 100644
+--- a/zig/src/families/glm/cuda_exl3_mul1_test.zig
++++ b/zig/src/families/glm/cuda_exl3_mul1_test.zig
+@@ -53,7 +53,7 @@ fn decode(a: std.mem.Allocator, k2: u32, words: []const u8, suh: []const u8, svh
+     return out;
+ }
+ 
+-test "GLM EXL3: mul1 experts at 2, 3 and 5 bits upload what core's float64 decoder reads as the stored rank cut, bit for bit" {
++test "GLM EXL3: mul1 experts at 2, 2.5, 3 and 5 bits upload what core's float64 decoder reads as the stored rank cut, bit for bit" {
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -61,7 +61,7 @@ test "GLM EXL3: mul1 experts at 2, 3 and 5 bits upload what core's float64 decod
+     const dims = 256;
+     const inter = 256;
+     const i = 7;
+-    for ([_]u32{ 4, 6, 10 }, 0..) |k2, seed| {
++    for ([_]u32{ 4, 6, 10, 5 }, 0..) |k2, seed| {
+         var m = Mock.init(testing.allocator);
+         defer m.deinit();
+         var prng = std.Random.DefaultPrng.init(0x6d756c31 + seed);
+diff --git a/zig/src/families/glm/cuda_mul1.zig b/zig/src/families/glm/cuda_mul1.zig
+index 103634333..9c17fc628 100644
+--- a/zig/src/families/glm/cuda_mul1.zig
++++ b/zig/src/families/glm/cuda_mul1.zig
+@@ -50,9 +50,14 @@ pub const Runtime = struct {
+ 
+     /// Strided bf16 inputs and bf16/fp32 outputs, with each row retaining the shared linear's shape-fixed plan.
+     pub fn run(r: *const Runtime, stream: cuda.Stream, w: cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool) !void {
++        return r.runFirst(stream, w, x, ldx, out, ldy, rows, wide, prompt, w.n);
++    }
++
++    /// `run` that writes each row's first `cols` outputs: a projection stored padded to whole 128-blocks.
++    pub fn runFirst(r: *const Runtime, stream: cuda.Stream, w: cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool, cols: usize) !void {
+         _ = prompt; // Dense.prompt and Dense.decode both use the same 128-row linear calls.
+         if (r.dense.xh == null or r.dense.counters == null) return error.Exl3Scratch;
+-        if (ldx < w.k or ldy < w.n) return error.RowStride;
++        if (ldx < w.k or cols == 0 or cols > w.n or ldy < cols) return error.RowStride;
+         const input = r.input orelse return error.Exl3Scratch;
+         const output = r.output orelse return error.Exl3Scratch;
+         if (input.len < 128 * @as(usize, w.k) * 2 or output.len < 128 * @as(usize, w.n) * 4)
+@@ -69,9 +74,10 @@ pub const Runtime = struct {
+             const contiguous_in = if (ldx == w.k) src else input.ptr;
+             if (ldx != w.k) try copy(stream, input.ptr, w.k * 2, src, ldx * 2, w.k * 2, count);
+             const dest = out + start * ldy * elem;
+-            const contiguous = if (ldy == w.n) dest else output.ptr;
++            const whole = cols == w.n and ldy == w.n;
++            const contiguous = if (whole) dest else output.ptr;
+             try r.dense.lin.matmul(stream, w, contiguous_in, .bf16, count, contiguous, if (wide) .f32 else .bf16, r.dense.xh.?.ptr, if (r.dense.z) |b| b.ptr else 0, r.dense.counters.?.ptr);
+-            if (ldy != w.n) try copy(stream, dest, ldy * elem, output.ptr, w.n * elem, w.n * elem, count);
++            if (!whole) try copy(stream, dest, ldy * elem, output.ptr, w.n * elem, cols * elem, count);
+         }
+     }
+ };
+diff --git a/zig/src/families/glm/cuda_mul1_load.zig b/zig/src/families/glm/cuda_mul1_load.zig
+index 012ac9f97..709075d6e 100644
+--- a/zig/src/families/glm/cuda_mul1_load.zig
++++ b/zig/src/families/glm/cuda_mul1_load.zig
+@@ -4,9 +4,28 @@ const core = @import("core");
+ const cuda = @import("cuda");
+ const projection = @import("cuda_proj.zig");
+ 
++const Span = @import("cuda_shard.zig").Span;
++
++/// Outputs are stored in whole 128-column blocks: 576 as 640, the last 64 never read.
++pub fn stored(n: usize) usize {
++    return std.mem.alignForward(usize, n, 128);
++}
++
++fn full(n: usize) Span {
++    return .{ .lo = 0, .hi = n };
++}
++
+ /// Upload a complete projection, retaining its stored K-major tile order and its own Hadamard scales.
+ pub fn single(L: anytype, comptime name: []const u8, args: anytype, k: usize, n: usize) !cuda.exl3.Weight {
++    return cut(L, name, args, k, n, full(k), full(n));
++}
++
++/// A rank's inputs `ks` and outputs `ns` of a stored K x N projection: whole 128-blocks, so each keeps its rotation.
++pub fn cut(L: anytype, comptime name: []const u8, args: anytype, k: usize, n: usize, ks: Span, ns: Span) !cuda.exl3.Weight {
+     if (k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0) return error.Exl3Shape;
++    for ([_]Span{ ks, ns }, [_]usize{ k, n }) |s, all| {
++        if (s.lo % 128 != 0 or s.hi % 128 != 0 or s.lo >= s.hi or s.hi > all) return error.Exl3Shape;
++    }
+     const t = try L.get(name ++ ".trellis", args);
+     if (t.rank != 3 or t.dtype != .i16 or t.dim(0) != k / 16 or t.dim(1) != n / 16)
+         return error.BadTrellis;
+@@ -28,14 +47,18 @@ pub fn single(L: anytype, comptime name: []const u8, args: anytype, k: usize, n:
+     const sv = try L.get(name ++ ".svh", args);
+     if (!su.is(.f16, &.{k}) or !sv.is(.f16, &.{n}) or su.bytes.len != k * 2 or sv.bytes.len != n * 2)
+         return error.BadScales;
+-    try L.host.appendSlice(L.gpa, t.bytes);
++    const tile = last * 2;
++    const row = n / 16 * tile;
++    if (ns.len() == n) try L.host.appendSlice(L.gpa, t.bytes[ks.lo / 16 * row .. ks.hi / 16 * row]) else for (ks.lo / 16..ks.hi / 16) |kt| {
++        try L.host.appendSlice(L.gpa, t.bytes[kt * row + ns.lo / 16 * tile .. kt * row + ns.hi / 16 * tile]);
++    }
+     const trellis = try L.put(name ++ ".trellis", args);
+-    try L.host.appendSlice(L.gpa, su.bytes);
++    try L.host.appendSlice(L.gpa, su.bytes[ks.lo * 2 .. ks.hi * 2]);
+     const suh = try L.put(name ++ ".suh", args);
+-    try L.host.appendSlice(L.gpa, sv.bytes);
++    try L.host.appendSlice(L.gpa, sv.bytes[ns.lo * 2 .. ns.hi * 2]);
+     const svh = try L.put(name ++ ".svh", args);
+-    const strides = cuda.exl3.strides(k, n, halves, false);
+-    const w: cuda.exl3.Weight = .{ .trellis = trellis, .suh = suh, .svh = svh, .k = @intCast(k), .n = @intCast(n), .halves = @intCast(halves), .codebook = .mul1, .stride_k = strides.k, .stride_nb = strides.nb };
++    const strides = cuda.exl3.strides(ks.len(), ns.len(), halves, false);
++    const w: cuda.exl3.Weight = .{ .trellis = trellis, .suh = suh, .svh = svh, .k = @intCast(ks.len()), .n = @intCast(ns.len()), .halves = @intCast(halves), .codebook = .mul1, .stride_k = strides.k, .stride_nb = strides.nb };
+     if (@hasField(@TypeOf(L.*), "tools")) {
+         const r = L.tools.mul1 orelse return error.FormatNotLoaded;
+         try r.reserve(L.stream, w);
+@@ -45,7 +68,12 @@ pub fn single(L: anytype, comptime name: []const u8, args: anytype, k: usize, n:
+ 
+ /// Two projections with independent rotations; their rounded outputs occupy consecutive columns of each row.
+ pub fn pair(L: anytype, comptime first: []const u8, comptime second: []const u8, args: anytype, k: usize, n0: usize, n1: usize) !projection.Proj {
+-    return .{ .exl3_pair = .{ try single(L, first, args, k, n0), try single(L, second, args, k, n1) } };
++    return .{ .exl3_pair = .{ try single(L, first, args, k, n0), try single(L, second, args, k, stored(n1)) } };
++}
++
++/// `pair` by one rank's outputs `ns` of each (gate and up).
++pub fn pairCut(L: anytype, comptime first: []const u8, comptime second: []const u8, args: anytype, k: usize, n: usize, ns: Span) !projection.Proj {
++    return .{ .exl3_pair = .{ try cut(L, first, args, k, n, full(k), ns), try cut(L, second, args, k, n, full(k), ns) } };
+ }
+ 
+ test {
+diff --git a/zig/src/families/glm/cuda_mul1_load_test.zig b/zig/src/families/glm/cuda_mul1_load_test.zig
+index c3372a630..e30604ed2 100644
+--- a/zig/src/families/glm/cuda_mul1_load_test.zig
++++ b/zig/src/families/glm/cuda_mul1_load_test.zig
+@@ -129,3 +129,56 @@ test "GLM EXL3: composed mul1 projections retain both independent rotations and
+     try testing.expectEqual(@as(u32, 128), p[1].n);
+     try testing.expectEqual(@as(u32, 10), p[1].halves);
+ }
++
++/// The weight's device tiles against the stored matrix, block by block, from stored input `klo` and output `nlo`.
++fn compareCut(m: *Mock, s: Shape, w: cuda.exl3.Weight, klo: usize, nlo: usize) !void {
++    const t = (try m.get("{s}.trellis", .{s.name})).bytes;
++    const up = try uploaded(m, w.trellis);
++    const tile = @as(usize, w.halves) * 16;
++    try testing.expectEqual(@as(usize, w.k / 16) * (w.n / 16) * tile, up.len);
++    for (0..w.k / 16) |kt| for (0..w.n / 16) |nt| {
++        const at = (kt * w.stride_k + (nt / 8) * w.stride_nb) * 4 + (nt % 8) * tile;
++        const from = ((klo / 16 + kt) * (s.n / 16) + nlo / 16 + nt) * tile;
++        if (!std.mem.eql(u8, up[at..][0..tile], t[from..][0..tile])) return error.Mul1Mismatch;
++    };
++    const su = (try m.get("{s}.suh", .{s.name})).bytes;
++    const sv = (try m.get("{s}.svh", .{s.name})).bytes;
++    try testing.expectEqualSlices(u8, su[klo * 2 ..][0 .. w.k * 2], try uploaded(m, w.suh));
++    try testing.expectEqualSlices(u8, sv[nlo * 2 ..][0 .. w.n * 2], try uploaded(m, w.svh));
++}
++
++test "GLM-5.4 pack: three ranks' cuts cover each mul1 projection once, every stored tile and scale in its place" {
++    const Span = @import("cuda_shard.zig").Span;
++    const Share = @import("cuda_shard.zig").Share;
++    const c: @import("config.zig").Config = .{ .dsa = true, .exl3 = true, .exl3_mul1 = true, .head_unit = 128, .hidden = 6144, .dense_inter = 12288, .moe_inter = 2048, .shared_inter = 2048, .mla_heads = 64, .kda_heads = 0, .vocab = 154880 };
++    const whole: Span = .{ .lo = 0, .hi = 256 };
++    var m: Mock = .init(testing.allocator);
++    defer m.deinit();
++    const out: Shape = .{ .name = "out", .k = 256, .n = 2048 };
++    const in: Shape = .{ .name = "in", .k = 2048, .n = 256 };
++    try synth(&m, out);
++    try synth(&m, in);
++    var at: usize = 0;
++    for (0..3) |rank| {
++        const s = (try Share.of(&c, rank, 3)).shared;
++        try testing.expectEqual(at, s.lo);
++        at = s.hi;
++        const w = try load.cut(&m, "{s}", .{out.name}, out.k, out.n, whole, s);
++        try compareCut(&m, out, w, 0, s.lo);
++        try testing.expectError(error.Mul1Mismatch, compareCut(&m, out, w, 0, if (s.lo == 0) 128 else s.lo - 128));
++        try compareCut(&m, in, try load.cut(&m, "{s}", .{in.name}, in.k, in.n, s, whole), s.lo, 0);
++    }
++    try testing.expectEqual(@as(usize, 2048), at);
++    try testing.expectError(error.Exl3Shape, load.cut(&m, "{s}", .{out.name}, out.k, out.n, whole, .{ .lo = 0, .hi = 704 })); // half a block
++    try testing.expectError(error.Exl3Shape, load.cut(&m, "{s}", .{out.name}, out.k, out.n, whole, .{ .lo = 0, .hi = 2176 }));
++}
++
++test "GLM-5.4 pack: kv_a's 576 outputs load from their 640 stored ones" {
++    var m: Mock = .init(testing.allocator);
++    defer m.deinit();
++    try synth(&m, .{ .name = "q_a", .k = 256, .n = 2048 });
++    try synth(&m, .{ .name = "kv_a", .k = 256, .n = 640 });
++    const p = (try load.pair(&m, "q_a", "kv_a", .{}, 256, 2048, 576)).exl3_pair;
++    try testing.expectEqual(@as(u32, 2048), p[0].n);
++    try testing.expectEqual(@as(u32, 640), p[1].n);
++}
+diff --git a/zig/src/families/glm/cuda_mul1_test.zig b/zig/src/families/glm/cuda_mul1_test.zig
+index 44361ba27..7e5220b84 100644
+--- a/zig/src/families/glm/cuda_mul1_test.zig
++++ b/zig/src/families/glm/cuda_mul1_test.zig
+@@ -122,6 +122,32 @@ test "GLM EXL3: mul1 composed prompt and decode calls preserve all rows without
+     try t.expectError(error.ShapeMismatch, projection.matmul(set, s, .{ .exl3_pair = pair }, 0, 4096, 0, 0, 1, 2047, 4096, false));
+ }
+ 
++test "GLM-5.4 pack: kv_a runs its 640 stored outputs and writes 576; another padding is refused" {
++    var d = driver();
++    const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x51) };
++    Record.stream = s.handle;
++    var r = runtime(&d);
++    defer r.deinit();
++    const pair = [_]cuda.exl3.Weight{ weight(6144, 2048, 8), weight(6144, 640, 8) };
++    for (pair) |w| try r.reserve(s, w);
++    const set: glue.Set = .{ .glue = undefined, .mul1 = &r };
++    for ([_]usize{ 1, 129 }) |rows| {
++        Record.copies = 0;
++        Record.elements = 0;
++        try projection.matmul(set, s, .{ .exl3_pair = pair }, 0x1000, 6144, 0x2000, 0, rows, 2624, 6144, false);
++        const chunks = std.math.divCeil(usize, rows, 128) catch unreachable;
++        try t.expectEqual(rows * 2688, Record.elements);
++        try t.expectEqual(2 * chunks, Record.copies);
++        const last = Record.copied[Record.copies - 1];
++        try t.expectEqual(@as(usize, 576 * 2), last.width);
++        try t.expectEqual(@as(usize, 640 * 2), last.src_pitch);
++        try t.expectEqual(@as(usize, 2624 * 2), last.dst_pitch);
++        try t.expectEqual(@as(u64, 0x2000) + (2048 + (chunks - 1) * 128 * 2624) * 2, last.dst);
++    }
++    for ([_]usize{ 2048, 2560, 2689 }) |n|
++        try t.expectError(error.ShapeMismatch, projection.matmul(set, s, .{ .exl3_pair = pair }, 0, 6144, 0, 0, 1, n, 6144, false));
++}
++
+ test "GLM EXL3: mul1 shared side scratch and counters are private and fully released" {
+     var d = driver();
+     const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x51) };
+diff --git a/zig/src/families/glm/cuda_native_loop.zig b/zig/src/families/glm/cuda_native_loop.zig
+new file mode 100644
+index 000000000..8f0b0763f
+--- /dev/null
++++ b/zig/src/families/glm/cuda_native_loop.zig
+@@ -0,0 +1,64 @@
++//! The glm_loop model type (GLM-5.4, text) on the GLM CUDA engine: full GLM-5.3's adapter with the loop's settings.
++const std = @import("std");
++const cuda = @import("cuda");
++const native = @import("cuda_native.zig");
++const env = @import("sys").env;
++
++pub const model_type = @import("config_loop.zig").model_type;
++pub const formats = @import("cuda_native_dsa.zig").formats;
++pub const default_context = native.default_context;
++pub const ceiling_switch = native.ceiling_switch;
++pub const raisedCeiling = native.raisedCeiling;
++pub const max_segments = native.max_segments;
++pub const prompt_rows = native.prompt_rows;
++pub const snap_grid = native.snap_grid;
++pub const explains_open = native.explains_open;
++pub const Room = native.Room;
++pub const Options = native.Options;
++pub const takes_drafter = false;
++pub const Peer = native.Peer;
++pub const LoneRun = native.LoneRun;
++pub const Loaded = native.Loaded;
++pub const benchmark = native.benchmark;
++pub const attach = native.attach;
++pub const share_states = native.share_states;
++pub const priceWindows = native.priceWindows;
++pub const fits = native.fits;
++pub const refuse = native.refuse;
++pub const kvPool = native.kvPool;
++pub const Place = native.Place;
++pub const place = native.place;
++pub const weightShare = native.weightShare;
++pub const capacity = native.capacity;
++pub const window_rows = native.window_rows;
++pub const snap_bytes = native.snap_bytes;
++pub const snap_min_bytes = native.snap_min_bytes;
++pub const snap_ready = native.snap_ready;
++pub const snap_link = native.snap_link;
++pub const snap_charged = native.snap_charged;
++pub const snap_spare = native.snap_spare;
++pub const snap_reuses = native.snap_reuses;
++pub const snap_save = native.snap_save;
++pub const snap_restore = native.snap_restore;
++pub const share_pool = native.share_pool;
++pub const share_attach = native.share_attach;
++pub const share_kept_ppm = native.share_kept_ppm;
++pub const share_salted = native.share_salted;
++pub const snap_drop = native.snap_drop;
++pub const startup_phase = native.startup_phase;
++pub const explain = native.explain;
++
++/// Defaults that carry a second key set; a value the operator set stands, and the loop refuses it by name.
++const defaults = [_][2][:0]const u8{
++    .{ "TF_KV_PAGES", "off" },
++    .{ "TF_GLM_PROMPT_PAIR", "0" },
++    .{ "TF_GLM_MULTI_FILL", "0" }, // a pass over two prompts has one stream's second keys
++};
++
++/// Every rank's open: no drafts, a window a stream, and prompts one at a time.
++pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
++    for (defaults) |d| _ = env.setenv(d[0], d[1], 0);
++    var plain = o;
++    plain.drafts = false;
++    return native.open(gpa, io, ctx, dir, kernels, plain);
++}
+diff --git a/zig/src/families/glm/cuda_proj.zig b/zig/src/families/glm/cuda_proj.zig
+index 0b63cbafa..89dcb5ceb 100644
+--- a/zig/src/families/glm/cuda_proj.zig
++++ b/zig/src/families/glm/cuda_proj.zig
+@@ -27,10 +27,12 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
+             return r.run(stream, q, x, x_stride, out, n, m, wide, set.prompt);
+         },
+         .exl3_pair => |p| {
+-            if (p[0].k != k or p[1].k != k or p[0].n + p[1].n != n) return error.ShapeMismatch;
++            if (p[0].k != k or p[1].k != k or n <= p[0].n) return error.ShapeMismatch;
++            const rest = n - p[0].n; // the second's outputs, stored padded to whole 128-blocks (kv_a: 576 of 640)
++            if (rest % 64 != 0 or std.mem.alignForward(usize, rest, 128) != p[1].n) return error.ShapeMismatch;
+             const r = set.mul1 orelse return error.FormatNotLoaded;
+             try r.run(stream, p[0], x, x_stride, out, n, m, wide, set.prompt);
+-            return r.run(stream, p[1], x, x_stride, out + @as(usize, p[0].n) * (if (wide) @as(usize, 4) else 2), n, m, wide, set.prompt);
++            return r.runFirst(stream, p[1], x, x_stride, out + @as(usize, p[0].n) * (if (wide) @as(usize, 4) else 2), n, m, wide, set.prompt, rest);
+         },
+         .bf16 => |p| return b16.matmul(set, stream, x, x_stride, p, out, part, m, n, k, wide),
+         .fp8g, .mxfp8 => |q| {
+diff --git a/zig/src/families/glm/cuda_shard.zig b/zig/src/families/glm/cuda_shard.zig
+index 6c1f223f5..7bd664c6b 100644
+--- a/zig/src/families/glm/cuda_shard.zig
++++ b/zig/src/families/glm/cuda_shard.zig
+@@ -112,7 +112,7 @@ pub fn withDsaColumns(c: *const Config, first: usize, total: usize, world: usize
+ pub const Decls = struct { kda: shard.Decl, mla: shard.Decl, dense: shard.Decl, moe: shard.Decl, shared: shard.Decl, vocab: shard.Decl };
+ 
+ pub fn decls(c: *const Config) Decls {
+-    const u: usize = if (c.tfq_align) 128 else unit;
++    const u: usize = if (c.tfq_align or c.exl3_mul1) 128 else unit; // whole rotation blocks
+     return .{
+         .kda = .{ .kind = .column, .unit = 1 },
+         .mla = .{ .kind = .column, .unit = 1 },
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index fe364f1ce..a2e9b42c8 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -270,9 +270,10 @@ const Loader = struct {
+     fn dense(L: *Loader, i: u32) !mlp.Layer {
+         const c = &L.w.config;
+         if (c.exl3_mul1) {
+-            const gu = try mul1.pair(L, "layers.{d}.mlp.gate_proj", "layers.{d}.mlp.up_proj", .{i}, c.hidden, c.dense_inter, c.dense_inter);
+-            const down = try mul1.single(L, "layers.{d}.mlp.down_proj", .{i}, c.dense_inter, c.hidden);
+-            return .{ .w = .{ .exl3 = .{ .gu = gu.exl3_pair, .down = down } }, .width = c.dense_inter, .dims = c.hidden, .limit = c.swiglu_limit };
++            const s = L.w.share.dense;
++            const gu = try mul1.pairCut(L, "layers.{d}.mlp.gate_proj", "layers.{d}.mlp.up_proj", .{i}, c.hidden, c.dense_inter, s);
++            const down = try mul1.cut(L, "layers.{d}.mlp.down_proj", .{i}, c.dense_inter, c.hidden, s, .{ .lo = 0, .hi = c.hidden });
++            return .{ .w = .{ .exl3 = .{ .gu = gu.exl3_pair, .down = down } }, .width = s.len(), .dims = c.hidden, .limit = c.swiglu_limit };
+         }
+         const s = L.w.share.dense;
+         const d = c.hidden;
+@@ -395,8 +396,8 @@ const Loader = struct {
+         const sh = L.w.share.shared;
+         const sw: []const formats.Format = &.{ .bf16, .fp8_pb, .mxfp8 };
+         const gu_parts = [_]formats.Part{ .{ .rel = "mlp.shared_experts.gate_proj", .rows = .{ sh.lo, sh.hi } }, .{ .rel = "mlp.shared_experts.up_proj", .rows = .{ sh.lo, sh.hi } } };
+-        const gu = if (c.exl3_mul1) try mul1.pair(L, "layers.{d}.mlp.shared_experts.gate_proj", "layers.{d}.mlp.shared_experts.up_proj", .{i}, d, c.shared_inter, c.shared_inter) else try formats.cutProj(L, L.prefix, i, &gu_parts, sw, "layers.{d}.moe.shared.gu");
+-        const sd: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.single(L, "layers.{d}.mlp.shared_experts.down_proj", .{i}, c.shared_inter, d) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "mlp.shared_experts.down_proj", .cols = .{ sh.lo, sh.hi } }}, sw, "layers.{d}.moe.shared.down");
++        const gu = if (c.exl3_mul1) try mul1.pairCut(L, "layers.{d}.mlp.shared_experts.gate_proj", "layers.{d}.mlp.shared_experts.up_proj", .{i}, d, c.shared_inter, sh) else try formats.cutProj(L, L.prefix, i, &gu_parts, sw, "layers.{d}.moe.shared.gu");
++        const sd: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.cut(L, "layers.{d}.mlp.shared_experts.down_proj", .{i}, c.shared_inter, d, sh, .{ .lo = 0, .hi = d }) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "mlp.shared_experts.down_proj", .cols = .{ sh.lo, sh.hi } }}, sw, "layers.{d}.moe.shared.down");
+         return .{
+             .router = router,
+             .bias = bias,
+@@ -486,7 +487,7 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
+ /// weights.load: embedding, layers, final norm, head rows (bf16, MXFP8), and optional MTP head (`mtp_load`).
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, mtp_load: MtpLoad) !Weights {
+     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, mtp_load);
+-    if (c.exl3_mul1 and share.world != 1) return error.Mul1NeedsSingleRank;
++    if (c.exl3_mul1 and !c.dsa and share.world != 1) return error.Mul1NeedsSingleRank; // KDA's fused qkv is not cut
+     if (c.exl3_mul1 and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
+     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
+     errdefer w.deinit();
+@@ -516,7 +517,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
+     if (c.exl3_mul1) {
+         L.ck = &head_ck;
+         L.prefix = "";
+-        w.head = .{ .exl3 = try mul1.single(&L, "lm_head", .{}, c.hidden, c.vocab) };
++        w.head = .{ .exl3 = try mul1.cut(&L, "lm_head", .{}, c.hidden, c.vocab, .{ .lo = 0, .hi = c.hidden }, share.vocab) };
+         L.ck = &ck;
+         L.prefix = prefix;
+     } else w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
+diff --git a/zig/src/native/cuda_families.zig b/zig/src/native/cuda_families.zig
+index 9f1b0405e..8beb4066a 100644
+--- a/zig/src/native/cuda_families.zig
++++ b/zig/src/native/cuda_families.zig
+@@ -16,7 +16,7 @@ const inkling2 = @import("inkling2");
+ const muse_glimmer = @import("muse_glimmer_cuda");
+ 
+ /// CUDA families provide metadata, open their lane backend and explain their refusals.
+-pub const registry = .{ nemotron.native, nemotron.omni, nemotron.transcribe, glm.native, glm.native_dsa, minimax.native, qwen35.native, qwen35.native_moe, qwen35.native_loop, flashnext.native, kolibri1.native, gemma4.native, gemma4.native31, spark25.native, dory.native, @import("dots_mocr_cuda").native, @import("nanbeige43_cuda").native, @import("muse_spark").native, @import("hy4_flash_fp8").native, @import("ernie5_5_cuda").native, @import("ricursive_cuda").tp2.native, @import("ricursive_cuda").native, @import("lfm3_cuda").native, @import("ling_cuda").native, @import("lfm2_moe_cuda").native, inkling2.native, muse_glimmer.native };
++pub const registry = .{ nemotron.native, nemotron.omni, nemotron.transcribe, glm.native, glm.native_dsa, glm.native_loop, minimax.native, qwen35.native, qwen35.native_moe, qwen35.native_loop, flashnext.native, kolibri1.native, gemma4.native, gemma4.native31, spark25.native, dory.native, @import("dots_mocr_cuda").native, @import("nanbeige43_cuda").native, @import("muse_spark").native, @import("hy4_flash_fp8").native, @import("ernie5_5_cuda").native, @import("ricursive_cuda").tp2.native, @import("ricursive_cuda").native, @import("lfm3_cuda").native, @import("ling_cuda").native, @import("lfm2_moe_cuda").native, inkling2.native, muse_glimmer.native };
+ /// Model types the CUDA opener also takes (`cuda_also_model_types`): listed after the families, with their formats.
+ const aliases: usize = blk: {
+     var n: usize = 0;
+diff --git a/zig/src/native/cuda_launch.zig b/zig/src/native/cuda_launch.zig
+index c958dcbb9..68b1f02e6 100644
+--- a/zig/src/native/cuda_launch.zig
++++ b/zig/src/native/cuda_launch.zig
+@@ -5,6 +5,7 @@ const mesh = @import("mesh");
+ const settings = @import("sys").environment;
+ const glm = @import("glm_cuda").native;
+ const glm_dsa = @import("glm_cuda").native_dsa; // full GLM-5.3: the same engine, placed the same way
++const glm_loop = @import("glm_cuda").native_loop; // and GLM-5.4
+ const minimax = @import("minimax_m3_cuda").native;
+ const nemotron = @import("nemotron");
+ 
+@@ -13,7 +14,7 @@ const Family = mesh.launch.Family;
+ 
+ /// Which rank aliases `F` reads: only the CUDA families that had their own rank variables.
+ pub fn family(comptime F: type) Family {
+-    if (F == glm or F == glm_dsa) return .glm;
++    if (F == glm or F == glm_dsa or F == glm_loop) return .glm;
+     if (F == minimax) return .minimax;
+     if (F == nemotron.native or F == nemotron.omni) return .nemotron;
+     return .other;
+diff --git a/zig/src/native/cuda_open.zig b/zig/src/native/cuda_open.zig
+index 8bda5d4fe..119b5390a 100644
+--- a/zig/src/native/cuda_open.zig
++++ b/zig/src/native/cuda_open.zig
+@@ -96,10 +96,6 @@ pub fn isSpecial(a: Allocator, io: std.Io, o: api.Open) bool {
+ 
+ /// Drama's, ZONOS3's, Qwen4's and LFM2's own engines by model type, using `on_volta` for Volta routing.
+ pub fn specialOn(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, on_volta: bool, problem: *[]const u8) !Answer {
+-    if (@import("core").unserved.why(o.model_type)) |why| {
+-        problem.* = why;
+-        return .{ .opened = null };
+-    }
+     if (std.mem.eql(u8, o.model_type, "fish_omni")) return .{ .opened = try @import("drama_open.zig").open(a, gpa, io, o, problem) };
+     if (std.mem.eql(u8, o.model_type, "zonos3")) return .{ .opened = try @import("zonos_open.zig").open(a, gpa, io, o, problem) };
+     if (isQwen4On(gpa, io, o, on_volta))
+diff --git a/zig/src/native/cuda_open_refusal_test.zig b/zig/src/native/cuda_open_refusal_test.zig
+index 177c91ab6..20fa0aaa8 100644
+--- a/zig/src/native/cuda_open_refusal_test.zig
++++ b/zig/src/native/cuda_open_refusal_test.zig
+@@ -53,14 +53,14 @@ test "a family's own --tp reaches it, and an open without --tp reaches its model
+     }
+ }
+ 
+-test "cuda.open refuses GLM-5.4 by name before any read; the registry does not list it as served" {
+-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+-    defer arena.deinit();
+-    const o: api.Open = .{ .dir = "/missing-refusal-test-checkpoint", .model_type = "glm_loop" };
+-    var problem: []const u8 = "";
+-    try std.testing.expect(try cuda.open(arena.allocator(), std.testing.allocator, std.testing.io, o, &problem) == null);
+-    try std.testing.expectEqualStrings(@import("core").unserved.why("glm_loop").?, problem);
+-    inline for (cuda.registry) |F| try std.testing.expect(!std.mem.eql(u8, F.model_type, "glm_loop"));
++test "the CUDA registry lists GLM-5.4 once, for EXL3 packs, with no separate drafter" {
++    var found: usize = 0;
++    inline for (cuda.registry) |F| if (comptime std.mem.eql(u8, F.model_type, "glm_loop")) {
++        found += 1;
++        try std.testing.expect(!F.takes_drafter and F.formats.len == 1);
++        try std.testing.expectEqualStrings("exl3", F.formats[0]);
++    };
++    try std.testing.expectEqual(@as(usize, 1), found);
+ }
+ 
+ test "Inkling 2 Mini: --kv-cache fp8 is refused by its own reason before any read; without it nothing changes" {
+-- 
+2.53.0
+

@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bizuayeu <30091157+Bizuayeu@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:05:44 +0900
+Subject: [PATCH] glm: GLM-5.4's second keys lie in their stream's arena, in
+ reach of every first cache's row index
+
+---
+ zig/src/families/glm/cuda_engine_shares.zig | 11 ++++-------
+ zig/src/families/glm/cuda_loop.zig          | 13 +++++++++----
+ zig/src/families/glm/cuda_state.zig         | 10 +++++-----
+ 3 files changed, 18 insertions(+), 16 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_engine_shares.zig b/zig/src/families/glm/cuda_engine_shares.zig
+index 08656d990..158129b26 100644
+--- a/zig/src/families/glm/cuda_engine_shares.zig
++++ b/zig/src/families/glm/cuda_engine_shares.zig
+@@ -103,16 +103,11 @@ pub fn seq(e: anytype) !Seq {
+ 
+ /// Bytes sequence `q` takes on this rank: its state and each other share's.
+ pub fn seqBytes(q: *const Seq) u64 {
+-    var n = stateBytes(&q.st);
+-    for (q.more) |*st| n += stateBytes(st);
++    var n: u64 = q.st.arena.buf.len;
++    for (q.more) |*st| n += st.arena.buf.len;
+     return n;
+ }
+ 
+-/// A state's arena, and GLM-5.4's second key sets beside it.
+-fn stateBytes(st: *const fw.State) u64 {
+-    return st.arena.buf.len + if (st.loop) |k| k.buf.len else 0;
+-}
+-
+ pub fn freeStates(gpa: std.mem.Allocator, more: []fw.State) void {
+     for (more) |*s| s.deinit();
+     gpa.free(more);
+@@ -280,5 +275,7 @@ test "GLM-5.4 config: a stream is charged every byte its state takes, its second
+         defer q.st.deinit();
+         try std.testing.expectEqual(body > 0, q.st.loop != null);
+         try std.testing.expectEqual(Fake.taken, seqBytes(&q));
++        // the keys: in the arena, before the last words, which a kept state copies through to its end
++        if (q.st.loop) |k| try std.testing.expect(k.buf.ptr >= q.st.arena.buf.ptr and k.buf.ptr + k.buf.len <= q.st.mtp_pos_dev);
+     }
+ }
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+index 21f674db1..7b01d5514 100644
+--- a/zig/src/families/glm/cuda_loop.zig
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -62,13 +62,18 @@ pub const Keys = struct {
+         return (key_rows + 1) * row; // a spare row, to start a whole number of rows from the layer's first cache
+     }
+ 
+-    pub fn init(d: *const cuda.Driver, c: *const cfg.Config) !?Keys {
++    /// Every set's bytes: they lie in the stream's arena, where an i32 row index reaches them from any first cache.
++    pub fn bytes(c: *const cfg.Config) usize {
++        return if (has(c)) c.loop.body * stride(c.latentRow() * 2) else 0;
++    }
++
++    /// The sets at `ptr`, `bytes` of the arena.
++    pub fn init(d: *const cuda.Driver, c: *const cfg.Config, ptr: u64) ?Keys {
+         if (!has(c)) return null;
+-        const row = c.latentRow() * 2;
+-        return .{ .buf = try cuda.DeviceBuffer.alloc(d, c.loop.body * stride(row)), .row = row };
++        return .{ .buf = .{ .d = d, .ptr = ptr, .len = bytes(c), .borrowed = true }, .row = c.latentRow() * 2 };
+     }
+ 
+-    /// Bytes from `lc` to `p`: the driver may place either first.
++    /// Bytes from `lc` to `p`, either first.
+     fn apart(p: u64, lc: u64) !i64 {
+         return (std.math.cast(i64, p) orelse return error.LoopKeysTooFar) - (std.math.cast(i64, lc) orelse return error.LoopKeysTooFar);
+     }
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index 972b4b15c..2be76e8a9 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -109,6 +109,7 @@ fn stateSizes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize
+         const k: usize = @intFromBool(shape.pooled(j)) * keep;
+         try sizes.appendSlice(gpa, &.{ rows * keep * lc_bytes, k * ring_rows * c.i_dim * 2, k * ring_rows * c.i_dim * 2, k * rows * pk_rows * c.i_dim * 2 });
+     }
++    try sizes.append(gpa, loop_mod.Keys.bytes(c)); // GLM-5.4's second keys, apart from the words after them that a kept state copies whole
+     try sizes.appendSlice(gpa, &.{ 4, c.hidden * 2 }); // MTP position and sequence-owned first-draft row
+     if (table) |t| try sizes.append(gpa, t * 4);
+     if (table) |t| if (ltable) try sizes.append(gpa, t * 4);
+@@ -463,14 +464,14 @@ pub const State = struct {
+         const rings = try gpa.alloc(u64, 2 * (nd + 1));
+         for (0..nd + 1) |j| rings[2 * j ..][0..2].* = .{ p[9 + 4 * j], p[10 + 4 * j] };
+         const ring_rows = @min(capacity, shapeOf(w).keys);
+-        var st: State = .{ .pool = c.kpool, .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8 and head) p[8 + 4 * nd] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = if (head) pk_rows else 0 }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head };
++        var st: State = .{ .pool = c.kpool, .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8 and head) p[8 + 4 * nd] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = if (head) pk_rows else 0 }, .mtp_pos_dev = p[13 + 4 * nd], .prompt_hidden = p[14 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head };
+         if (paged) |q| {
+-            st.table = p[14 + 4 * nd];
+-            if (q.split) st.ltable = p[15 + 4 * nd];
++            st.table = p[15 + 4 * nd];
++            if (q.split) st.ltable = p[16 + 4 * nd];
+             st.capacity = 0; // no rows until a stream's pages are mapped
+             st.place(w, q);
+         }
+-        st.loop = try loop_mod.Keys.init(d, c);
++        st.loop = loop_mod.Keys.init(d, c, p[12 + 4 * nd]);
+         return st;
+     }
+ 
+@@ -482,7 +483,6 @@ pub const State = struct {
+     }
+ 
+     pub fn deinit(st: *State) void {
+-        if (st.loop) |*k| k.buf.free();
+         st.arena.buf.free();
+         st.gpa.free(st.cur);
+         st.gpa.free(st.caches);
+-- 
+2.53.0
+

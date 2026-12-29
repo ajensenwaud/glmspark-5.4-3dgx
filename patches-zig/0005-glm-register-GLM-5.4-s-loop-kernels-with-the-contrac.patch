@@ -1,0 +1,616 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:01:14 +1100
+Subject: [PATCH] glm: register GLM-5.4's loop kernels with the contract
+
+The key lists are checked exactly and the gate against float64. Each
+row launched alone must give the bytes it gives in its batch. The
+compile limits are not recorded yet.
+Refs #11549
+---
+ docs/kernel-contract-coverage.md         |   4 +
+ docs/kernel-contract.md                  |   4 +
+ zig/glm_contract_host.zig                |   4 +
+ zig/src/families/glm/cuda_loop.zig       |  30 ++-
+ zig/tests/cuda/contract_glm_controls.zig |   4 +
+ zig/tests/cuda/contract_glm_loop.zig     | 296 +++++++++++++++++++++++
+ zig/tests/cuda/contract_glm_loop_ref.zig | 158 ++++++++++++
+ 7 files changed, 496 insertions(+), 4 deletions(-)
+ create mode 100644 zig/tests/cuda/contract_glm_loop.zig
+ create mode 100644 zig/tests/cuda/contract_glm_loop_ref.zig
+
+diff --git a/docs/kernel-contract-coverage.md b/docs/kernel-contract-coverage.md
+index f04f8657d..cb499cb21 100644
+--- a/docs/kernel-contract-coverage.md
++++ b/docs/kernel-contract-coverage.md
+@@ -304,6 +304,10 @@ Full GLM-5.3's indexer values run on the same kernels (`contract_glm_full.zig`):
+ 64 roped query dims against float64 (allowing the roped queries' bf16 rounding), `tf_glm_index_scores` bit-equal to
+ it, `tf_glm_dsa_tokens` at pools of 1, and `tf_glm_index_write`'s LayerNormed keys roped on 64 dims, with four
+ controls: queries or keys left unroped, keys read as pools of 4, and token lists one position late.
++CUDA also checks GLM-5.4's loop (`contract_glm_loop.zig`): the second cycle's key lists (`tf_glm_loop_tokens`), after
++the first cycle's picks and after every key, exact against the host's, and the gate (`tf_glm_loop_gate`) against
++float64 through its sigmoid. A row launched alone gives the bytes it gives in its batch. Two controls: the second key
++set read one row late, and bf16's epsilon in the gate's norm.
+ CUDA also checks `TF_GLM_KV_HOST`'s gather (`tf_glm_kvh_*` in `glm_ops.cu`, launched by `cuda_kv_host.zig`): the
+ marks (a slot for each distinct pick; past its slots, the call flagged and no row left marked), the picked rows into
+ their slots from host pages or the layer's row cache, the token lists' slots, the marks cleared, the dense rows through
+diff --git a/docs/kernel-contract.md b/docs/kernel-contract.md
+index 588515679..3cdabc55d 100644
+--- a/docs/kernel-contract.md
++++ b/docs/kernel-contract.md
+@@ -1219,6 +1219,10 @@ Full GLM-5.3's indexer values run on the same kernels (`contract_glm_full.zig`):
+ 64 roped query dims against float64 (allowing the roped queries' bf16 rounding), `tf_glm_index_scores` bit-equal to
+ it, `tf_glm_dsa_tokens` at pools of 1, and `tf_glm_index_write`'s LayerNormed keys roped on 64 dims, with four
+ controls: queries or keys left unroped, keys read as pools of 4, and token lists one position late.
++CUDA also checks GLM-5.4's loop (`contract_glm_loop.zig`): the second cycle's key lists (`tf_glm_loop_tokens`), after
++the first cycle's picks and after every key, exact against the host's, and the gate (`tf_glm_loop_gate`) against
++float64 through its sigmoid. A row launched alone gives the bytes it gives in its batch. Two controls: the second key
++set read one row late, and bf16's epsilon in the gate's norm.
+ CUDA also checks `TF_GLM_KV_HOST`'s gather (`tf_glm_kvh_*` in `glm_ops.cu`, launched by `cuda_kv_host.zig`): the
+ marks (a slot for each distinct pick; past its slots, the call flagged and no row left marked), the picked rows into
+ their slots from host pages or the layer's row cache, the token lists' slots, the marks cleared, the dense rows through
+diff --git a/zig/glm_contract_host.zig b/zig/glm_contract_host.zig
+index dd1f4e7d7..3df1f4f22 100644
+--- a/zig/glm_contract_host.zig
++++ b/zig/glm_contract_host.zig
+@@ -60,3 +60,7 @@ test {
+     _ = @import("tests/cuda/contract_glm_f32w_host.zig");
+     _ = @import("tests/cuda/glm_loader_control.zig");
+ }
++
++test {
++    _ = @import("tests/cuda/contract_glm_loop_ref.zig");
++}
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+index f142e2036..392f61551 100644
+--- a/zig/src/families/glm/cuda_loop.zig
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -233,11 +233,28 @@ pub fn keyLists(k: dsa_block.Kernels, stream: cuda.Stream, r: fw.Rank, j: u32, r
+     // without a chosen list the first cycle attended every key
+     const chosen = dsa_block.sparseRows(r.w.layers[j].mixer.mla, st.pos, rows);
+     const shift = @divExact(try Keys.apart(set, first), @as(i64, @intCast(keys.row))) - @as(i64, @intCast(keys.base));
+-    var a: cuda.Args = .{};
+-    inline for (.{ if (chosen) picked.tokens else 0, if (chosen) picked.counts else 0, @as(c_int, @intCast(w)), st.pos_dev, @as(c_longlong, shift), @as(c_int, @intCast(c.loop.window)), s.tokens, s.counts }) |v| a.add(v);
+-    try cuda_pdl.launch(try k.ops.function("tf_glm_loop_tokens"), .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 } }, stream, &a);
++    const lists: Lists = .{ .picks = if (chosen) picked.tokens else 0, .picked = if (chosen) picked.counts else 0, .w = w, .pos = st.pos_dev, .shift = shift, .window = c.loop.window, .tokens = s.tokens, .counts = s.counts };
++    try lists.write(k.ops, stream, rows);
+ }
+ 
++/// One launch of the second cycle's key lists: `picks` and `picked` are zero where the first cycle attended every key.
++pub const Lists = struct {
++    picks: u64, // i32 [rows][w]
++    picked: u64, // i32 [rows]
++    w: usize,
++    pos: u64, // i32: the first row's position
++    shift: i64, // the second key set's position 0, in rows from the first's
++    window: usize,
++    tokens: u64, // i32 [rows][w + window]
++    counts: u64, // i32 [rows]
++
++    pub fn write(l: Lists, ops: cuda.Module, stream: cuda.Stream, rows: usize) !void {
++        var a: cuda.Args = .{};
++        inline for (.{ l.picks, l.picked, @as(c_int, @intCast(l.w)), l.pos, @as(c_longlong, l.shift), @as(c_int, @intCast(l.window)), l.tokens, l.counts }) |v| a.add(v);
++        try cuda_pdl.launch(try ops.function("tf_glm_loop_tokens"), .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 } }, stream, &a);
++    }
++};
++
+ /// A cycle's end: its rows blended with the rows it started from (tf_glm_loop_gate).
+ fn gate(f: *const fw.Forward, r: fw.Rank, cycle: u32, rows: usize) !void {
+     const c = &r.w.config;
+@@ -248,8 +265,13 @@ fn gate(f: *const fw.Forward, r: fw.Rank, cycle: u32, rows: usize) !void {
+ 
+ /// `rows` bf16 rows of `x` in place: each blended with its row of `input` by the gate at `g` ([d weights | bias]).
+ pub fn gateRows(ops: cuda.Module, stream: cuda.Stream, input: u64, x: u64, g: u64, d: usize, rows: usize) !void {
++    return gateRowsEps(ops, stream, input, x, g, d, rows, gate_eps);
++}
++
++/// gateRows at an epsilon of the caller's (the kernel contract plants a wrong one).
++pub fn gateRowsEps(ops: cuda.Module, stream: cuda.Stream, input: u64, x: u64, g: u64, d: usize, rows: usize, eps: f32) !void {
+     var a: cuda.Args = .{};
+-    inline for (.{ input, x, g, g + d * 2, @as(c_int, @intCast(d)), gate_eps }) |v| a.add(v);
++    inline for (.{ input, x, g, g + d * 2, @as(c_int, @intCast(d)), eps }) |v| a.add(v);
+     try cuda_pdl.launch(try ops.function("tf_glm_loop_gate"), .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &a);
+ }
+ 
+diff --git a/zig/tests/cuda/contract_glm_controls.zig b/zig/tests/cuda/contract_glm_controls.zig
+index 12773469f..09bb85e7e 100644
+--- a/zig/tests/cuda/contract_glm_controls.zig
++++ b/zig/tests/cuda/contract_glm_controls.zig
+@@ -6,11 +6,13 @@ const check = @import("check.zig");
+ const g = @import("core").contract.gates;
+ const Set = @import("contract_glm_regions.zig").Set;
+ const kv_host = @import("contract_glm_kv_host.zig");
++const loop = @import("contract_glm_loop.zig");
+ 
+ pub const Controls = struct {
+     sets: [2]Set, // on interleaved pages, then on TF_GLM_KV_SPLIT's two regions (each launch given the other's table)
+     ops: ?cuda.Module, // glm_ops: TF_GLM_KV_HOST's gather kernels and their controls (null: the page cases alone)
+     kvh: ?*kv_host.Set = null,
++    loop: ?*loop.Set = null, // GLM-5.4's key lists and gate, with their two controls
+     a: ?std.mem.Allocator = null,
+     regions: ?*Set = null, // TF_GLM_KV_SPLIT's eight cases on two regions, unplanted, made by append first
+     f: glm.glue.Kernels,
+@@ -22,6 +24,7 @@ pub const Controls = struct {
+ 
+     pub fn deinit(self: *Controls) void {
+         for (&self.sets) |*x| x.deinit();
++        if (self.loop) |x| x.destroy(self.a.?);
+         if (self.kvh) |k| k.destroy(self.a.?);
+         if (self.regions) |r| r.destroy(self.a.?);
+     }
+@@ -32,5 +35,6 @@ pub const Controls = struct {
+         for (&self.sets) |*x| try x.append(a, kernels);
+         const ops = self.ops orelse return;
+         self.kvh = try kv_host.Set.create(a, self.sets[0].lat.rig.gpu, self.sets[0].lat.rig.s, ops, kernels);
++        self.loop = try loop.Set.create(a, self.sets[0].lat.rig.gpu, self.sets[0].lat.rig.s, ops, kernels);
+     }
+ };
+diff --git a/zig/tests/cuda/contract_glm_loop.zig b/zig/tests/cuda/contract_glm_loop.zig
+new file mode 100644
+index 000000000..13df7f417
+--- /dev/null
++++ b/zig/tests/cuda/contract_glm_loop.zig
+@@ -0,0 +1,296 @@
++//! GLM-5.4's loop kernels under the contract on CUDA: the second cycle's key lists, and the gate on a cycle's rows.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const loop = @import("glm_cuda").loop;
++const check_ = @import("check.zig");
++const rig_ = @import("contract_rig.zig");
++const ref = @import("contract_glm_loop_ref.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const hidden = 6144;
++const row_alone = "the same kernel, a row a launch";
++
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
++
++fn gateDepth(s: c.Shape) usize {
++    return ref.depth(s.n);
++}
++
++/// rows x picks x window, as a decode step, a verify window and a prompt chunk launch it.
++const list_shapes = [_]c.Shape{ .{ .rows = 1, .n = 2048, .k = 128 }, .{ .rows = 8, .n = 2048, .k = 128 }, .{ .rows = 2048, .n = 2048, .k = 128 } };
++const gate_shapes = [_]c.Shape{ .{ .rows = 1, .n = hidden, .k = hidden }, .{ .rows = 8, .n = hidden, .k = hidden }, .{ .rows = 2048, .n = hidden, .k = hidden } };
++
++pub const Lists = struct {
++    rig: rig_.Rig,
++    ops: cuda.Module,
++    picked: bool, // the first cycle chose its keys; else it attended every key
++    late: bool = false, // the control: the launch reads the second key set one row late
++    shape: c.Shape = undefined,
++    at: usize = 0,
++    shift: i64 = 0,
++    picks: []i32 = &.{},
++    in: [3]u64 = @splat(0), // picks, their counts, the position
++    tokens: u64 = 0,
++    counts: u64 = 0,
++    msg: [160]u8 = undefined,
++
++    const vt = g.hooks(Lists);
++
++    pub fn kernel(self: *Lists) g.Kernel {
++        const name = if (self.late) "control: GLM-5.4 key lists read the second key set a row late" else if (self.picked) "cuda glm tf_glm_loop_tokens after the first cycle's picks" else "cuda glm tf_glm_loop_tokens after every key";
++        return .{ .spec = .{ .name = name, .accum = .none, .depth = noSums, .out = .raw, .nan = .{ .stated = "integers only: positions and cache rows, each list as the host writes it, alone or in its batch" }, .served = &list_shapes }, .ctx = self, .vt = &vt, .control = if (self.late) .shapes else null };
++    }
++
++    pub fn deinit(self: *Lists) void {
++        self.rig.gpu.gpa.free(self.picks);
++        self.picks = &.{};
++        self.rig.deinit();
++    }
++
++    /// Positions from below the window up (every key), or past `n` keys (picks); a second key set before or after.
++    pub fn prepare(self: *Lists, shape: c.Shape, _: g.Fill, seed: u64) !bool {
++        if (shape.rows == 0 or shape.n == 0 or shape.k == 0) return false;
++        const a = self.rig.gpu.gpa;
++        self.rig.reset();
++        a.free(self.picks);
++        self.picks = &.{};
++        self.shape = shape;
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        self.at = if (self.picked) shape.n + 3 else (@min(shape.n, @max(shape.rows, 131)) - shape.rows);
++        self.shift = if (rng.boolean()) 5_000_000 else -700_000;
++        self.picks = try a.alloc(i32, shape.rows * shape.n);
++        for (self.picks, 0..) |*p, i| p.* = @intCast(rng.uintLessThan(usize, self.at + i / shape.n + 1));
++        const counts = try a.alloc(i32, shape.rows);
++        defer a.free(counts);
++        @memset(counts, @intCast(shape.n));
++        const pos: i32 = @intCast(self.at);
++        self.in = .{ try self.rig.input(std.mem.sliceAsBytes(self.picks)), try self.rig.input(std.mem.sliceAsBytes(counts)), try self.rig.input(std.mem.asBytes(&pos)) };
++        self.tokens = try self.rig.output(shape.rows * self.width() * 4);
++        self.counts = try self.rig.output(shape.rows * 4);
++        return true;
++    }
++
++    fn width(self: *const Lists) usize {
++        return self.shape.n + self.shape.k;
++    }
++
++    fn write(self: *Lists, first: usize, rows: usize, pos: u64, tokens: u64, counts: u64) !void {
++        const l: loop.Lists = .{
++            .picks = if (self.picked) self.in[0] + first * self.shape.n * 4 else 0,
++            .picked = if (self.picked) self.in[1] + first * 4 else 0,
++            .w = self.shape.n,
++            .pos = pos,
++            .shift = self.shift + @intFromBool(self.late),
++            .window = self.shape.k,
++            .tokens = tokens,
++            .counts = counts,
++        };
++        try l.write(self.ops, self.rig.s, rows);
++        try self.rig.s.synchronize();
++    }
++
++    pub fn run(self: *Lists) !void {
++        try self.write(0, self.shape.rows, self.in[2], self.tokens, self.counts);
++    }
++
++    pub fn count(self: *Lists) usize {
++        return self.shape.rows * (self.width() + 1) * 4;
++    }
++
++    pub fn reference(_: *Lists, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
++
++    /// Every entry against the host's list, the entries past it untouched, and three rows again a launch each.
++    pub fn check(self: *Lists, _: g.Gate) !?[]const u8 {
++        const a = self.rig.gpu.gpa;
++        const w = self.width();
++        const got = try a.dupe(u8, try self.rig.bytes(self.tokens, self.shape.rows * w * 4));
++        defer a.free(got);
++        const counts = try a.dupe(u8, try self.rig.bytes(self.counts, self.shape.rows * 4));
++        defer a.free(counts);
++        for (0..self.shape.rows) |r| {
++            const q = self.at + r;
++            const picks = if (self.picked) self.picks[r * self.shape.n ..][0..self.shape.n] else null;
++            var n: i32 = 0;
++            for (0..w) |i| {
++                const want = ref.entry(picks, q, self.shape.k, self.shift, i);
++                n += @intFromBool(want != null);
++                const v = std.mem.readInt(i32, got[(r * w + i) * 4 ..][0..4], .little);
++                if (v != want orelse -1) return try std.fmt.bufPrint(&self.msg, "row {d} entry {d}: {d} where the list has {?d}", .{ r, i, v, want });
++            }
++            const v = std.mem.readInt(i32, counts[r * 4 ..][0..4], .little);
++            if (v != n) return try std.fmt.bufPrint(&self.msg, "row {d}: count {d} where {d} is due", .{ r, v, n });
++        }
++        for ([_]usize{ 0, self.shape.rows / 2, self.shape.rows - 1 }) |r| {
++            const pos: i32 = @intCast(self.at + r);
++            const alone = try self.rig.output(w * 4);
++            const one = try self.rig.output(4);
++            try self.write(r, 1, try self.rig.input(std.mem.asBytes(&pos)), alone, one);
++            if (!std.mem.eql(u8, got[r * w * 4 ..][0 .. w * 4], try self.rig.bytes(alone, w * 4)) or
++                !std.mem.eql(u8, counts[r * 4 ..][0..4], try self.rig.bytes(one, 4)))
++                return try std.fmt.bufPrint(&self.msg, "row {d} alone differs from its batch", .{r});
++        }
++        return null;
++    }
++};
++
++pub const Gate = struct {
++    rig: rig_.Rig,
++    ops: cuda.Module,
++    alone: bool = false, // held to its own bytes a row a launch
++    narrow_eps: bool = false, // the control: bf16's epsilon in the norm, not the fp32 one torch takes
++    shape: c.Shape = undefined,
++    fill: g.Fill = .random,
++    x: []u16 = &.{}, // bf16 [rows][d]: the cycle's input
++    h: []u16 = &.{}, // bf16 [rows][d]: its result
++    w: []u16 = &.{}, // bf16 [d + 1]: the weights, then the bias
++    gates: []ref.Gate = &.{},
++    in: [3]u64 = @splat(0),
++    out: u64 = 0,
++
++    const vt = g.hooks(Gate);
++
++    pub fn kernel(self: *Gate) g.Kernel {
++        const name = if (self.narrow_eps) "control: GLM-5.4 gate with bf16's epsilon" else if (self.alone) "cuda glm tf_glm_loop_gate, each row as it is alone" else "cuda glm tf_glm_loop_gate";
++        return .{
++            .spec = .{
++                .name = name,
++                .accum = .f32,
++                .depth = gateDepth,
++                .out = .bf16,
++                .in_place = true, // on the result rows, which `run` copies in first
++                .replaces = if (self.alone) row_alone else null,
++                .tiles = .{ .{}, .{ .size = ref.threads }, .{} },
++                .served = &gate_shapes,
++            },
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.narrow_eps) .shapes else null,
++        };
++    }
++
++    fn free(self: *Gate) void {
++        const a = self.rig.gpu.gpa;
++        inline for (.{ "x", "h", "w", "gates" }) |name| {
++            a.free(@field(self, name));
++            @field(self, name) = &.{};
++        }
++    }
++
++    pub fn deinit(self: *Gate) void {
++        self.free();
++        self.rig.deinit();
++    }
++
++    /// Rows from 1e-4 to 40 in size; non-finite: a NaN and an infinity in one row of each input; stress: ref.stress.
++    pub fn prepare(self: *Gate, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        const d = shape.n;
++        if (shape.rows == 0 or d == 0) return false;
++        const a = self.rig.gpu.gpa;
++        self.rig.reset();
++        self.free();
++        self.shape = shape;
++        self.fill = fill;
++        self.x = try a.alloc(u16, shape.rows * d);
++        self.h = try a.alloc(u16, shape.rows * d);
++        self.w = try a.alloc(u16, d + 1);
++        self.gates = try a.alloc(ref.Gate, shape.rows);
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        const sizes = [_]f32{ 1e-3, 1, 1e-4, 40, 0.05 };
++        for (self.x, self.h, 0..) |*u, *v, i| {
++            u.* = c.toBf16(sizes[i / d % sizes.len] * rng.floatNorm(f32));
++            v.* = c.toBf16(sizes[i / d % sizes.len] * rng.floatNorm(f32));
++        }
++        for (self.w[0..d]) |*v| v.* = c.toBf16(2 * rng.floatNorm(f32) / @sqrt(@as(f32, @floatFromInt(d))));
++        self.w[d] = c.toBf16(0.25);
++        if (fill == .stress) ref.stress(rng, self.x, self.w[0..d], self.h, d, self.w[d], loop.gate_eps);
++        if (fill == .nonfinite) {
++            const nan = c.toBf16(std.math.nan(f32));
++            const inf = c.toBf16(std.math.inf(f32));
++            self.x[d / 3] = nan; // row 0 of 5 or more
++            self.x[d + d / 2] = inf;
++            self.h[2 * d + 5] = nan;
++            self.h[3 * d - 1] = inf;
++            self.h[3 * d] = c.toBf16(-std.math.inf(f32));
++        }
++        for (self.gates, 0..) |*v, r| v.* = .of(self.x[r * d ..][0..d], self.w[0..d], self.w[d], loop.gate_eps, fill == .stress);
++        self.in = .{ try self.rig.input(std.mem.sliceAsBytes(self.x)), try self.rig.input(std.mem.sliceAsBytes(self.h)), try self.rig.input(std.mem.sliceAsBytes(self.w)) };
++        self.out = try self.rig.output(self.h.len * 2);
++        return true;
++    }
++
++    fn blend(self: *Gate, out: u64, first: usize, rows: usize) !void {
++        const at = first * self.shape.n * 2;
++        const d = self.rig.gpu.d;
++        try d.check(d.api.cuMemcpyDtoDAsync_v2(out + at, self.in[1] + at, rows * self.shape.n * 2, self.rig.s.handle), "cuMemcpyDtoDAsync");
++        try loop.gateRowsEps(self.ops, self.rig.s, self.in[0] + at, out + at, self.in[2], self.shape.n, rows, if (self.narrow_eps) 0x1p-7 else loop.gate_eps);
++    }
++
++    pub fn run(self: *Gate) !void {
++        try self.blend(self.out, 0, self.shape.rows);
++        try self.rig.s.synchronize();
++    }
++
++    /// The same rows, each its own launch.
++    pub fn replaced(self: *Gate) ![]const u8 {
++        const out = try self.rig.scratch(self.h.len * 2);
++        for (0..self.shape.rows) |r| try self.blend(out, r, 1);
++        return self.rig.bytes(out, self.h.len * 2);
++    }
++
++    pub fn count(self: *Gate) usize {
++        return self.h.len;
++    }
++
++    pub fn reference(self: *Gate, want: []f64, mag: []f64) !void {
++        for (want, self.x, self.h, 0..) |*w, x, h, i| w.* = self.gates[i / self.shape.n].blend(x, h);
++        @memset(mag, 0); // `bounds` carries the sums' errors through the sigmoid
++    }
++
++    pub fn bounds(self: *Gate, want: []const f64, _: []const f64, allow: []f64) !void {
++        for (allow, want, self.x, self.h, 0..) |*l, w, x, h, i|
++            l.* = if (std.math.isFinite(w)) self.gates[i / self.shape.n].allow(x, h, w) else 0;
++    }
++
++    pub fn simulate(self: *Gate, acc: c.Accum, order: g.Order, out: []f64) !void {
++        const d = self.shape.n;
++        for (0..self.shape.rows) |r| {
++            const beta = try ref.Gate.summed(self.rig.gpu.gpa, self.x[r * d ..][0..d], self.w[0..d], self.w[d], loop.gate_eps, acc, order);
++            const got: ref.Gate = .{ .beta = beta, .off = 0 };
++            for (out[r * d ..][0..d], self.x[r * d ..][0..d], self.h[r * d ..][0..d]) |*o, x, h| o.* = got.blend(x, h);
++        }
++    }
++};
++
++/// Every registration, on the heap: the gates hold pointers to them.
++pub const Set = struct {
++    lists: [3]Lists,
++    gates: [3]Gate,
++
++    pub fn create(a: std.mem.Allocator, gpu: check_.Gpu, s: cuda.Stream, ops: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !*Set {
++        const x = try a.create(Set);
++        errdefer a.destroy(x);
++        const rig: rig_.Rig = .{ .gpu = gpu, .s = s };
++        x.* = .{
++            .lists = .{ .{ .rig = rig, .ops = ops, .picked = true }, .{ .rig = rig, .ops = ops, .picked = false }, .{ .rig = rig, .ops = ops, .picked = true, .late = true } },
++            .gates = .{ .{ .rig = rig, .ops = ops }, .{ .rig = rig, .ops = ops, .alone = true }, .{ .rig = rig, .ops = ops, .narrow_eps = true } },
++        };
++        for (&x.lists) |*k| try kernels.append(a, k.kernel());
++        for (&x.gates) |*k| try kernels.append(a, k.kernel());
++        return x;
++    }
++
++    pub fn destroy(x: *Set, a: std.mem.Allocator) void {
++        for (&x.lists) |*k| k.deinit();
++        for (&x.gates) |*k| k.deinit();
++        a.destroy(x);
++    }
++};
+diff --git a/zig/tests/cuda/contract_glm_loop_ref.zig b/zig/tests/cuda/contract_glm_loop_ref.zig
+new file mode 100644
+index 000000000..f42c15d59
+--- /dev/null
++++ b/zig/tests/cuda/contract_glm_loop_ref.zig
+@@ -0,0 +1,158 @@
++//! Float64 references for GLM-5.4's loop kernels: the gate and its error bound, and the second cycle's key list.
++const std = @import("std");
++const core = @import("core");
++const c = core.contract.spec;
++const rows_ = core.contract.rows;
++
++pub const threads = 256; // a gate block's: each sums every 256th value, then a tree over the threads
++
++/// A value's roundings on the way through a row's sums at width `d`.
++pub fn depth(d: usize) usize {
++    return (d + threads - 1) / threads + std.math.log2_int(usize, threads);
++}
++
++/// One row's gate, sigmoid(sum(x w) / sqrt(sum(x x) / d + eps) + bias), and how far fp32 may put it from here.
++pub const Gate = struct {
++    beta: f64,
++    off: f64,
++
++    /// `exact`: the row's sums are integers fp32 holds in any order, so only the steps after them round.
++    pub fn of(x: []const u16, w: []const u16, bias: u16, eps: f64, exact: bool) Gate {
++        var squares: f64 = 0;
++        var dot: f64 = 0;
++        var size: f64 = 0;
++        for (x, w) |a, b| {
++            const u: f64 = c.fromBf16(a);
++            const v: f64 = c.fromBf16(b);
++            squares += u * u;
++            dot += u * v;
++            size += @abs(u * v);
++        }
++        return from(squares, dot, size, x.len, bias, eps, exact);
++    }
++
++    fn from(squares: f64, dot: f64, size: f64, d: usize, bias: u16, eps: f64, exact: bool) Gate {
++        const u = 0x1p-24;
++        const s = @sqrt(squares / @as(f64, @floatFromInt(d)) + eps);
++        const z = dot / s + c.fromBf16(bias);
++        const beta = 1 / (1 + @exp(-z));
++        const work = if (exact) 0 else c.gamma(@floatFromInt(depth(d)), u);
++        // the two sums, then the division by d, the eps, the root, the quotient and the bias
++        const dz = work * size / s + @abs(dot / s) * (work / 2 + 4 * u) + @abs(z) * u;
++        return .{ .beta = beta, .off = beta * (1 - beta) * dz + 5 * u * beta }; // expf within 2 ulp, the add, the division
++    }
++
++    /// The same gate with its sums taken in `acc`, for the harness's replay.
++    pub fn summed(a: std.mem.Allocator, x: []const u16, w: []const u16, bias: u16, eps: f64, acc: c.Accum, order: rows_.Order) !f64 {
++        const t = try a.alloc(f64, 2 * x.len);
++        defer a.free(t);
++        for (x, w, t[0..x.len], t[x.len..]) |p, q, *s, *v| {
++            const f: f64 = c.fromBf16(p);
++            s.* = f * f;
++            v.* = f * c.fromBf16(q);
++        }
++        return from(rows_.sumIn(acc, order, t[0..x.len]), rows_.sumIn(acc, order, t[x.len..]), 0, x.len, bias, eps, true).beta;
++    }
++
++    pub fn blend(g: Gate, x: u16, h: u16) f64 {
++        const v: f64 = c.fromBf16(x);
++        return v + g.beta * (c.fromBf16(h) - v);
++    }
++
++    /// The most a bf16 output may miss `want` by: the gate's error, the difference and the sum in fp32, one rounding.
++    pub fn allow(g: Gate, x: u16, h: u16, want: f64) f64 {
++        const gap = @abs(@as(f64, c.fromBf16(h)) - c.fromBf16(x));
++        const work = gap * (g.off + g.beta * 0x1p-24) + @abs(want) * 0x1p-24;
++        return work + 0x1p-8 * (@abs(want) + work) + 0x1p-133;
++    }
++};
++
++/// Integer rows whose products nearly cancel, exact in fp32 in any order, and `h` rows that put each output near zero.
++pub fn stress(rng: std.Random, x: []u16, w: []u16, h: []u16, d: usize, bias: u16, eps: f64) void {
++    const half = d / 2;
++    for (w[0..d], 0..) |*v, i| {
++        const n: f32 = @floatFromInt(rng.intRangeAtMost(i32, 1, 8));
++        v.* = c.toBf16(if (i < half) n else -n);
++    }
++    for (0..x.len / d) |r| {
++        const row = x[r * d ..][0..d];
++        for (row) |*v| v.* = c.toBf16(@floatFromInt(rng.intRangeAtMost(i32, 1, 8)));
++        // steps of one in x change the dot by w: walk it to the target
++        var dot: f64 = 0;
++        for (row, w[0..d]) |a, b| dot += @as(f64, c.fromBf16(a)) * c.fromBf16(b);
++        const target: f64 = 4;
++        var i: usize = 0;
++        while (dot != target and i < 64 * d) : (i += 1) {
++            const at = i % d;
++            const a = c.fromBf16(row[at]);
++            const b = c.fromBf16(w[at]);
++            const step: f32 = if ((dot > target) == (b > 0)) -1 else 1;
++            if (@abs(b) > @abs(dot - target) or a + step < 1 or a + step > 8) continue;
++            row[at] = c.toBf16(a + step);
++            dot += step * b;
++        }
++        const g: Gate = .of(row, w[0..d], bias, eps, true);
++        for (h[r * d ..][0..d], row) |*v, a| v.* = c.toBf16(@floatCast(c.fromBf16(a) * (1 - 1 / g.beta)));
++    }
++}
++
++/// Entry `i` of the list at position `q`: the first cycle's keys, then the last `window` own ones at row p + shift.
++pub fn entry(picks: ?[]const i32, q: usize, window: usize, shift: i64, i: usize) ?i32 {
++    const first = if (picks) |p| p.len else q + 1;
++    const own = @min(q + 1, window);
++    if (i < first) return if (picks) |p| p[i] else @intCast(i);
++    if (i < first + own) return @intCast(@as(i64, @intCast(q + 1 - own + i - first)) + shift);
++    return null;
++}
++
++test "GLM-5.4 contract: fp32 replays the gate's stress rows exactly, and fp16 and bf16 sums miss by over 100 times" {
++    const a = std.testing.allocator;
++    const d = 6144;
++    const rows = 4;
++    const x = try a.alloc(u16, 2 * rows * d + d);
++    defer a.free(x);
++    const h = x[rows * d ..][0 .. rows * d];
++    const w = x[2 * rows * d ..];
++    const bias = c.toBf16(0.25);
++    var rng = std.Random.DefaultPrng.init(54);
++    stress(rng.random(), x[0 .. rows * d], w, h, d, bias, 0x1p-23);
++    for ([_]rows_.Order{ .sequential, .pairwise, .strided }) |order| {
++        var worst: [3]f64 = @splat(0);
++        for (0..rows) |r| {
++            const row = x[r * d ..][0..d];
++            const g: Gate = .of(row, w, bias, 0x1p-23, true);
++            for ([_]c.Accum{ .f32, .f16, .bf16 }, &worst) |acc, *most| {
++                const other: Gate = .{ .beta = try Gate.summed(a, row, w, bias, 0x1p-23, acc, order), .off = 0 };
++                for (row, h[r * d ..][0..d]) |p, q| {
++                    const want = g.blend(p, q);
++                    const miss = @abs(other.blend(p, q) - want) / g.allow(p, q, want);
++                    most.* = @max(most.*, if (std.math.isFinite(miss)) miss else std.math.inf(f64));
++                }
++            }
++        }
++        try std.testing.expect(worst[0] <= 1);
++        try std.testing.expect(worst[1] >= 100 and worst[2] >= 100);
++    }
++}
++
++test "GLM-5.4 contract: the wrong epsilon, bf16's own, leaves the bound on small rows" {
++    const d = 6144;
++    var x: [d]u16 = undefined;
++    var w: [d]u16 = undefined;
++    var rng = std.Random.DefaultPrng.init(5);
++    for (&x, &w) |*p, *q| {
++        p.* = c.toBf16(1e-3 * rng.random().floatNorm(f32));
++        q.* = c.toBf16(2 * rng.random().floatNorm(f32) / @sqrt(@as(f32, d)));
++    }
++    const right: Gate = .of(&x, &w, 0, 0x1p-23, false);
++    const wrong: Gate = .of(&x, &w, 0, 0x1p-7, false);
++    try std.testing.expect(@abs(right.beta - wrong.beta) > 1000 * right.off);
++}
++
++test "GLM-5.4 contract: a key list is the first cycle's keys, then the row's own window, then nothing" {
++    try std.testing.expectEqual(@as(?i32, 5), entry(null, 5, 4, 100, 5));
++    for ([_]i32{ 102, 103, 104, 105 }, 6..) |want, i| try std.testing.expectEqual(@as(?i32, want), entry(null, 5, 4, 100, i));
++    try std.testing.expectEqual(@as(?i32, null), entry(null, 5, 4, 100, 10));
++    try std.testing.expectEqual(@as(?i32, 9), entry(&.{ 3, 9 }, 700, 4, -50, 1));
++    try std.testing.expectEqual(@as(?i32, 650), entry(&.{ 3, 9 }, 700, 4, -50, 5));
++}
+-- 
+2.53.0
+

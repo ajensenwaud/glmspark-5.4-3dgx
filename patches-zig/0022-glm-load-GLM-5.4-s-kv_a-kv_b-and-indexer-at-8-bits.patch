@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:00:30 +1100
+Subject: [PATCH] glm: load GLM-5.4's kv_a, kv_b and indexer at 8 bits
+
+- TF_GLM_DENSE_BITS=8 now works on a FITQ folder of GLM-5.4: those matrices are rounded to 8 bits while loading, and the pack stays as it is. Off by default.
+- kv_b gets its own absorb and expand kernels: 36 us a pass instead of 55, equal bits to the bf16 ones where both hold the same weights.
+- On three GB10s, mixed questions: 28.5 to 29.4 tok/s; at 124,000 tokens 24.3 to 25.7. Agreement with the BF16 original is unchanged: 93.0% on code, 87.3% on technical text.
+---
+ zig/kernels/cuda/glm_glue.cu              |  1 +
+ zig/kernels/cuda/glm_glue_int8.cuh        | 88 +++++++++++++++++++++++
+ zig/src/families/glm/cuda_dsa_block.zig   |  9 +--
+ zig/src/families/glm/cuda_dsa_load.zig    | 64 ++++++++++++++++-
+ zig/src/families/glm/cuda_engine.zig      |  4 +-
+ zig/src/families/glm/cuda_glue.zig        |  2 +
+ zig/src/families/glm/cuda_latent.zig      | 20 +++---
+ zig/src/families/glm/cuda_latent_test.zig | 27 +++++--
+ zig/src/families/glm/cuda_loop.zig        | 12 +++-
+ zig/src/families/glm/cuda_mtp_shared.zig  |  2 +-
+ zig/src/families/glm/cuda_shared.zig      |  2 +-
+ zig/src/families/glm/cuda_weights.zig     |  2 +-
+ 12 files changed, 206 insertions(+), 27 deletions(-)
+ create mode 100644 zig/kernels/cuda/glm_glue_int8.cuh
+
+diff --git a/zig/kernels/cuda/glm_glue.cu b/zig/kernels/cuda/glm_glue.cu
+index 617a26d0a..3c3dad078 100644
+--- a/zig/kernels/cuda/glm_glue.cu
++++ b/zig/kernels/cuda/glm_glue.cu
+@@ -5,6 +5,7 @@
+ #include "glm_glue_moe.cuh"
+ #include "glm_glue_router.cuh"
+ #include "glm_glue_latent.cuh"
++#include "glm_glue_int8.cuh"
+ #include "glm_glue_index.cuh"
+ #include "glm_glue_bmm.cuh"
+ #include "glm_glue_attn.cuh"
+diff --git a/zig/kernels/cuda/glm_glue_int8.cuh b/zig/kernels/cuda/glm_glue_int8.cuh
+new file mode 100644
+index 000000000..44da21088
+--- /dev/null
++++ b/zig/kernels/cuda/glm_glue_int8.cuh
+@@ -0,0 +1,88 @@
++// kv_b at 8 bits (TF_GLM_DENSE_BITS=8): the absorb and expand of common/mla.cuh on int8 rows, each with an fp32 scale.
++#pragma once
++
++#include "glm_glue_latent.cuh"
++
++namespace glm_int8 {
++
++// Eight neighbouring weights of a row, as they stand (the row's scale is put on its query or its output).
++__device__ __forceinline__ void eight(const int8_t* p, float (&w)[8]) {
++  const uint2 u = *reinterpret_cast<const uint2*>(p);
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++    w[j] = (float)(int8_t)(u.x >> (8 * j));
++    w[4 + j] = (float)(int8_t)(u.y >> (8 * j));
++  }
++}
++
++}  // namespace glm_int8
++
++// tf_mla_absorb_q_192's launch and order: q_nope the first 192 of a head's qs columns, qa rows qaw apart; the scales
++// [heads][192] follow wk [heads][192][512].
++extern "C" __global__ void __launch_bounds__(128)
++    tf_glm_absorb_q8(const __nv_bfloat16* q, const int8_t* wk, __nv_bfloat16* qa, int64_t rows, int64_t heads,
++                     int64_t rb, int64_t qs, int64_t qaw) {
++  glm_pdl::enter();
++  constexpr int D = 192, LW = 512, R = D / 32;
++  __shared__ float smem[128];
++  const float* scale = reinterpret_cast<const float*>(wk + heads * D * LW);
++  const int t = threadIdx.x, k0 = t >> 2, nq = t & 3, warp = t >> 5;
++  const int64_t h = blockIdx.x, n0 = (int64_t)blockIdx.y * 32 + nq * 8, r0 = blockIdx.z * rb;
++  float w[R][8], s[R];
++#pragma unroll
++  for (int rep = 0; rep < R; ++rep) {
++    glm_int8::eight(wk + (h * D + k0 + 32 * rep) * LW + n0, w[rep]);
++    s[rep] = scale[h * D + k0 + 32 * rep];
++  }
++  for (int64_t r = r0; r < r0 + rb && r < rows; ++r) {
++    float qv[R];
++    for (int rep = 0; rep < R; ++rep) qv[rep] = fmul(bf(q[(r * heads + h) * qs + k0 + 32 * rep]), s[rep]);
++    for (int j = 0; j < 8; ++j) {
++      float a = fmul(w[1][j], qv[1]);
++      a = __fmaf_rn(w[0][j], qv[0], a);
++      for (int rep = 2; rep < R; ++rep) a = __fmaf_rn(w[rep][j], qv[rep], a);
++      for (int o = 16; o >= 4; o >>= 1) a = a + __shfl_xor_sync(0xffffffffu, a, o);
++      if ((t & 28) == 0) smem[(nq * 8 + j) * 4 + warp] = a;
++    }
++    __syncthreads();
++    float v = smem[t];
++    v = v + __shfl_xor_sync(0xffffffffu, v, 2);
++    v = v + __shfl_xor_sync(0xffffffffu, v, 1);
++    if ((t & 3) == 0) qa[(r * heads + h) * qaw + (int64_t)blockIdx.y * 32 + t / 4] = __float2bfloat16_rn(v);
++    __syncthreads();
++  }
++}
++
++// tf_glm_expand_v on int8 rows: the scales [heads][256] follow wv [heads][256][512].
++extern "C" __global__ void __launch_bounds__(128)
++    tf_glm_expand_v8(const __nv_bfloat16* ol, const int8_t* wv, __nv_bfloat16* out, int64_t rows, int64_t heads,
++                     int64_t rb) {
++  glm_pdl::enter();
++  constexpr int DV = 256, LW = 512;
++  __shared__ float smem[32];
++  const float* scale = reinterpret_cast<const float*>(wv + heads * DV * LW);
++  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, kb = (warp & 1) * 256 + lane * 8, nb = warp >> 1;
++  const int64_t h = blockIdx.x, n0 = (int64_t)blockIdx.y * 16, r0 = blockIdx.z * rb;
++  float w[8][8];
++#pragma unroll
++  for (int rep = 0; rep < 8; ++rep) glm_int8::eight(wv + (h * DV + n0 + nb + 2 * rep) * LW + kb, w[rep]);
++  const float s = t < 32 ? scale[h * DV + n0 + t / 2] : 0.f;
++  for (int64_t r = r0; r < r0 + rb && r < rows; ++r) {
++    float o[8];
++    for (int j = 0; j < 8; ++j) o[j] = bf(ol[(r * heads + h) * LW + kb + j]);
++    for (int rep = 0; rep < 8; ++rep) {
++      float a = fmul(w[rep][1], o[1]);
++      a = __fmaf_rn(w[rep][0], o[0], a);
++      for (int j = 2; j < 8; ++j) a = __fmaf_rn(w[rep][j], o[j], a);
++      a = tf_common::warp_sum(a);
++      if (lane == 0) smem[(nb + 2 * rep) * 2 + (warp & 1)] = a;
++    }
++    __syncthreads();
++    if (t < 32) {
++      float v = smem[t];
++      v = v + __shfl_xor_sync(0xffffffffu, v, 1);
++      if ((t & 1) == 0) out[(r * heads + h) * DV + n0 + t / 2] = __float2bfloat16_rn(fmul(v, s));
++    }
++    __syncthreads();
++  }
++}
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index b9cd2114d..0c0638c3f 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -38,8 +38,9 @@ pub const Layer = struct {
+     q_norm: u64,
+     kv_norm: u64,
+     q_b: projection.Proj,
+-    wk: u64,
++    wk: u64, // bf16 [heads][qk][lw], or with kv_b8 int8 and then an fp32 scale a row; wv the same, [heads][dv][lw]
+     wv: u64,
++    kv_b8: bool = false,
+     o: projection.Proj,
+     index: Index,
+     heads: usize,
+@@ -145,7 +146,7 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x:
+     windowMark(k, stream, .attend);
+     const stamp = prof.span(k.prof, stream, .projections);
+     defer stamp.end();
+-    try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
++    try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw, l.kv_b8);
+ }
+ 
+ /// A verify window's time so far belongs to `section`; prompt chunks have their own trace.
+@@ -259,7 +260,7 @@ fn prepareMode(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
+     if (ix.own) try projection.matmul(set, stream, ix.kw, x, x_stride, s.ikr, s.mm_part, rows, ix.d + ix.heads, l.dims, false);
+     if (ix.own and ix.gate != 0) try glue.router(set, stream, x, x_stride, ix.gate, s.igr, s.router_part, rows, l.dims, ix.d);
+     if (!keys_only) {
+-        try latent.absorbQ(set, stream, s.q, l.wk, s.qa, rows, l.heads, l.qk, l.rope, l.lw);
++        try latent.absorbQ(set, stream, s.q, l.wk, s.qa, rows, l.heads, l.qk, l.rope, l.lw, l.kv_b8);
+         if (qc) |columns| {
+             try columnMatmul(set, stream, ix.qb, s.qr, l.q_lora, s.qi, s.q, s.mm_part, rows, ix.heads * ix.d, l.q_lora, columns);
+         } else if (!keys_only and qi and ix.own) {
+@@ -335,7 +336,7 @@ pub fn blockLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scr
+     const pstamp = prof.span(k.prof, stream, .projections);
+     defer pstamp.end();
+     const off = (rows - 1) * l.heads * l.lw * 2;
+-    try latent.expandV(k.set, stream, s.ol + off, l.wv, s.vn, 1, l.heads, l.dv, l.lw); // its o, into vn's row 0
++    try latent.expandV(k.set, stream, s.ol + off, l.wv, s.vn, 1, l.heads, l.dv, l.lw, l.kv_b8); // its o, into vn's row 0
+     try fill(k.set, stream, l, s, 0, 1, out);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_dsa_load.zig b/zig/src/families/glm/cuda_dsa_load.zig
+index 8851db376..20d1c1587 100644
+--- a/zig/src/families/glm/cuda_dsa_load.zig
++++ b/zig/src/families/glm/cuda_dsa_load.zig
+@@ -63,9 +63,10 @@ pub fn dsa(L: anytype, i: u32) !dsa_block.Layer {
+     const kv_b = try L.get("layers.{d}.self_attn.kv_b_proj.weight", .{i});
+     const per = qk + c.v_dim; // a head's kv_b rows: its keys, then its values
+     const total = c.mla_heads * per;
+-    for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per, head * per + qk, total);
++    const b8 = if (@hasField(@TypeOf(L.*), "tools")) L.tools.kv_b8 and !mtp else false;
++    if (b8) try rows8(L, kv_b, h, per, 0, qk, total) else for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per, head * per + qk, total);
+     const wk = try L.put("layers.{d}.dsa.absorb.wk", .{i});
+-    for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per + qk, (head + 1) * per, total);
++    if (b8) try rows8(L, kv_b, h, per, qk, per, total) else for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per + qk, (head + 1) * per, total);
+     const wv = try L.put("layers.{d}.dsa.absorb.wv", .{i});
+     const o: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.cut(L, "layers.{d}.self_attn.o_proj", .{i}, c.mla_heads * c.v_dim, c.hidden, .{ .lo = h.lo * c.v_dim, .hi = h.hi * c.v_dim }, .{ .lo = 0, .hi = c.hidden }) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "self_attn.o_proj", .cols = .{ h.lo * c.v_dim, h.hi * c.v_dim } }}, wants, "layers.{d}.dsa.o");
+     const inv = try ropeInv(L);
+@@ -77,6 +78,7 @@ pub fn dsa(L: anytype, i: u32) !dsa_block.Layer {
+         .q_b = q_b,
+         .wk = wk,
+         .wv = wv,
++        .kv_b8 = b8,
+         .o = o,
+         .index = if (c.shared.isSet(i)) shared(c) else try index(L, i, mtp, inv),
+         .heads = h.len(),
+@@ -173,6 +175,64 @@ fn absorbRows(L: anytype, mx: ?formats.mxfp8.Mxfp8, t: anytype, name: []const u8
+     try L.rows(t, lo, hi, total, .bf16);
+ }
+ 
++/// Rows [from, to) of each head `h` holds of kv_b (`per` rows a head) as int8, then an fp32 scale for each: its largest
++/// weight is 127 of them.
++fn rows8(L: anytype, t: anytype, h: shard.Span, per: usize, from: usize, to: usize, total: usize) !void {
++    if (t.dtype != .bf16 or t.rank != 2 or t.dim(0) != total or t.bytes.len != total * t.dim(1) * 2) return error.UnexpectedTensor;
++    const k = t.dim(1);
++    const values = std.mem.bytesAsSlice(u16, t.bytes);
++    const rows = h.len() * (to - from);
++    const out = try L.host.addManyAsSlice(L.gpa, rows * k + rows * 4);
++    for (0..rows) |r| {
++        const row = values[((h.lo + r / (to - from)) * per + from + r % (to - from)) * k ..][0..k];
++        var most: f32 = 0;
++        for (row) |v| most = @max(most, @abs(wide(v)));
++        if (!std.math.isFinite(most)) return error.UnexpectedTensor;
++        const scale = most / 127;
++        for (out[r * k ..][0..k], row) |*o, v| o.* = @bitCast(if (scale == 0) @as(i8, 0) else @as(i8, @intFromFloat(@round(wide(v) / scale))));
++        out[rows * k + 4 * r ..][0..4].* = @bitCast(scale);
++    }
++}
++
++fn wide(v: u16) f32 {
++    return @bitCast(@as(u32, v) << 16);
++}
++
++test "GLM DSA: kv_b at 8 bits keeps each of its heads' rows within half a step, scales after the codes" {
++    const heads = 3;
++    const per = 5; // two key rows, three value rows
++    const k = 8;
++    var bits: [heads * per * k]u16 = undefined;
++    var random: std.Random.DefaultPrng = .init(8);
++    for (&bits, 0..) |*b, i| b.* = @truncate(@as(u32, @bitCast(if (i / k == 6) 0 else random.random().floatNorm(f32))) >> 16);
++    const Tensor = struct {
++        dtype: enum { bf16 } = .bf16,
++        rank: usize = 2,
++        bytes: []const u8,
++        fn dim(_: @This(), i: usize) usize {
++            return if (i == 0) heads * per else k;
++        }
++    };
++    var l: struct { gpa: std.mem.Allocator = std.testing.allocator, host: std.ArrayList(u8) = .empty } = .{};
++    defer l.host.deinit(l.gpa);
++    const t: Tensor = .{ .bytes = std.mem.sliceAsBytes(&bits) };
++    for ([_][2]usize{ .{ 0, 2 }, .{ 2, 5 } }) |cut| {
++        l.host.clearRetainingCapacity();
++        try rows8(&l, t, .{ .lo = 1, .hi = 3 }, per, cut[0], cut[1], heads * per);
++        const n = cut[1] - cut[0];
++        try std.testing.expectEqual(2 * n * (k + 4), l.host.items.len);
++        for (0..2 * n) |r| {
++            const scale: f32 = @bitCast(l.host.items[2 * n * k + 4 * r ..][0..4].*);
++            for (0..k) |j| {
++                const want = wide(bits[((1 + r / n) * per + cut[0] + r % n) * k + j]);
++                const code: i8 = @bitCast(l.host.items[r * k + j]);
++                try std.testing.expect(@abs(want - @as(f32, @floatFromInt(code)) * scale) <= scale * 0.5001);
++            }
++        }
++    }
++    try std.testing.expectError(error.UnexpectedTensor, rows8(&l, t, .{ .lo = 0, .hi = 1 }, per, 0, 2, heads * per + 1));
++}
++
+ test "GLM DSA columns: loader rows cover q_a and kv_a exactly once on each rank" {
+     var parts: [2]formats.Part = undefined;
+     try std.testing.expectEqual(@as(usize, 1), projectionParts(.{ .lo = 0, .hi = 1024 }, 1536, &parts));
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 2827077f4..6d8e54286 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -207,7 +207,9 @@ pub const Engine = struct {
+         if (held.count > 1) try held_shares.refused(&o, o.drafter, o.vision != null or has_packs);
+         const tiler: tile.Tiler = .{ .gpa = gpa, .mk = &e.m.mm, .s = stream, .d = d, .enabled = o.settings.tiled, .dense = o.settings.dense_bits, .head = o.settings.head_bits, .packs = &e.packs };
+         const mtp_load: weights.MtpLoad = if (!e.mtp) .none else if (o.drafter) .draft_only else .full;
+-        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, mtp_load), tiler, tile.Tiler.apply);
++        var tools = e.m.tools();
++        tools.kv_b8 = c.fitq and o.settings.dense_bits == 8; // kv_b's halves too, which no linear reads
++        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, tools, checkpoint, c, share, layers, mtp_load), tiler, tile.Tiler.apply);
+         errdefer e.w.deinit();
+         errdefer {
+             gpa.free(e.packs.ptrs);
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 07758944e..8d71e384c 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -94,6 +94,8 @@ pub const Kernels = struct {
+     hc_finish_f32w: cuda.Function,
+     absorb_q: cuda.Function,
+     expand_v: cuda.Function,
++    absorb_q8: cuda.Function, // glm_glue_int8.cuh: kv_b at 8 bits (TF_GLM_DENSE_BITS=8)
++    expand_v8: cuda.Function,
+     lat_write: cuda.Function,
+     lat_write_fp8: cuda.Function,
+     lat_write_fp8_paged: cuda.Function,
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index 47ba13f5e..2a506b5ac 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -51,14 +51,18 @@ fn cdiv(a: usize, b: usize) u32 {
+     return @intCast((a + b - 1) / b);
+ }
+ 
+-/// latent.absorb_q (BF16 kv_b): out [rows][heads][lw + rd] = q [rows][heads][d + rd] . wk, fp32; rd roped columns.
+-pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, rows: usize, heads: usize, d: usize, rd: usize, lw: usize) !void {
++/// latent.absorb_q: out [rows][heads][lw + rd] = q [rows][heads][d + rd] . wk, fp32; rd roped columns; `b8`: int8 wk.
++pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, rows: usize, heads: usize, d: usize, rd: usize, lw: usize, b8: bool) !void {
++    if (b8) {
++        if (rd != rope_width or d != cuda.mla.glm_nope or lw != latent_width) return error.LatentShape;
++        return rowBlocks(set.glue.absorb_q8, stream, q, wk, out, rows, heads, lw / 32, .{ @as(i64, @intCast(d + rd)), @as(i64, @intCast(lw + rd)) });
++    }
+     if (rd != 0) {
+         if (rd != rope_width or d != cuda.mla.glm_nope) return error.LatentShape;
+         return (try roped(set)).absorbQ(stream, q, d + rd, wk, out, lw + rd, rows, heads, d, lw);
+     }
+     if (d != 256 or lw != 512) return error.LatentShape;
+-    try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32);
++    try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32, .{});
+ }
+ 
+ /// Where rope turns a row's 64 columns: from x + r x_row + h x_head into out + r o_row + h o_head (bf16 elements).
+@@ -71,17 +75,17 @@ pub fn rope(set: glue.Set, stream: cuda.Stream, v: RopeRows, rows: usize, heads:
+ }
+ 
+ /// The absorb and expand launches: rows in one block in decode windows, prompt_rb a block in prompt chunks.
+-fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, rows: usize, heads: usize, cols: usize) !void {
++fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, rows: usize, heads: usize, cols: usize, extra: anytype) !void {
+     const rb = if (rows >= prompt_rows) prompt_rb else rows;
+     var a: cuda.Args = .{};
+-    inline for (.{ in, w, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(rb)) }) |v| a.add(v);
++    inline for (.{ in, w, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(rb)) } ++ extra) |v| a.add(v);
+     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(heads), .y = @intCast(cols), .z = cdiv(rows, rb) }, .block = .{ .x = 128 } }, stream, &a);
+ }
+ 
+-/// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].
+-pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
++/// latent.expand_v: out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw], bf16 or (`b8`) int8.
++pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize, b8: bool) !void {
+     if (dv != 256 or lw != 512) return error.LatentShape;
+-    try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
++    try rowBlocks(if (b8) set.glue.expand_v8 else set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16, .{});
+ }
+ 
+ /// A latent cache holds BF16 rows, or E4M3 rows followed by one FP32 scale per row.
+diff --git a/zig/src/families/glm/cuda_latent_test.zig b/zig/src/families/glm/cuda_latent_test.zig
+index 5ce479638..fdc37bfde 100644
+--- a/zig/src/families/glm/cuda_latent_test.zig
++++ b/zig/src/families/glm/cuda_latent_test.zig
+@@ -23,8 +23,8 @@ fn sizes(id: usize) []const u8 {
+         ids.chunks_32_fp8_paged_fused => "888888888844884",
+         ids.merge => "888888844",
+         ids.lat_write => "8888888",
+-        ids.absorb_q, ids.expand_v => "888888",
+-        mla_ids.absorb_q_192, mla_ids.absorb_q => "88888888",
++        ids.absorb_q, ids.expand_v, ids.expand_v8 => "888888",
++        mla_ids.absorb_q_192, mla_ids.absorb_q, ids.absorb_q8 => "88888888",
+         mla_ids.rope => "888888884",
+         ids.rmsnorm_512, ids.rmsnorm_1536 => "88888844",
+         ids.bmm_tile => "888888844",
+@@ -81,6 +81,8 @@ const Launch = struct {
+ const ids = struct {
+     const absorb_q = fieldId("absorb_q");
+     const expand_v = fieldId("expand_v");
++    const absorb_q8 = fieldId("absorb_q8");
++    const expand_v8 = fieldId("expand_v8");
+     const lat_write = fieldId("lat_write");
+     const chunks_16 = fieldId("chunks_16");
+     const chunks_32 = fieldId("chunks_32");
+@@ -163,9 +165,9 @@ test "GLM latent: GLM-5.3-Flash's absorb, chunks and merge keep their kernels, g
+     var f: Fakes = undefined;
+     f.init();
+     const set: glue.Set = .{ .glue = &f.ks };
+-    try latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 100, 32, 256, 0, 512);
++    try latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 100, 32, 256, 0, 512, false);
+     try t.expectEqual(Seen{ .id = ids.absorb_q, .grid = .{ 32, 16, 2 }, .block = 128, .shared = 0, .args = args16(&.{ 0x10, 0x20, 0x30, 100, 32, 64 }) }, Launch.seen[0]);
+-    try t.expectError(error.LatentShape, latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 3, 32, 192, 0, 512));
++    try t.expectError(error.LatentShape, latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 3, 32, 192, 0, 512, false));
+     for ([_]usize{ 16, 32 }, [_]usize{ ids.chunks_16, ids.chunks_32 }, [_]u32{ glue.chunksSmem(16), glue.chunksSmem(32) }) |hb, id, smem| {
+         Launch.n = 0;
+         try latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0, .{ .pt = 0x60, .ps = flash_ps }, 0x70, p, 0x80, 0x90, 3, 32, 512, 2, 0.0625, hb);
+@@ -184,11 +186,22 @@ test "GLM latent: GLM-5.3-Flash's absorb, chunks and merge keep their kernels, g
+     try t.expectEqual(@as(u64, 1), Launch.seen[0].args[12]);
+ }
+ 
++test "GLM latent: kv_b at 8 bits takes its own absorb and expand, with the bf16 ones' grids and strides" {
++    var f: Fakes = undefined;
++    f.init();
++    const set: glue.Set = .{ .glue = &f.ks };
++    try latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 3, 22, 192, 64, 512, true);
++    try t.expectEqual(Seen{ .id = ids.absorb_q8, .grid = .{ 22, 16, 1 }, .block = 128, .shared = 0, .args = args16(&.{ 0x10, 0x20, 0x30, 3, 22, 3, 256, 576 }) }, Launch.seen[0]);
++    try latent.expandV(set, f.stream(), 0x10, 0x20, 0x30, 100, 22, 256, 512, true);
++    try t.expectEqual(Seen{ .id = ids.expand_v8, .grid = .{ 22, 16, 2 }, .block = 128, .shared = 0, .args = args16(&.{ 0x10, 0x20, 0x30, 100, 22, 64 }) }, Launch.seen[1]);
++    try t.expectError(error.LatentShape, latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 3, 32, 256, 0, 512, true)); // GLM-5.3-Flash's
++}
++
+ test "GLM latent: full GLM-5.3's 576-wide rows take cuda.mla's absorb_q_192 and 16-head roped tiles, the same merge" {
+     var f: Fakes = undefined;
+     f.init();
+     const set: glue.Set = .{ .glue = &f.ks, .mla = &f.m };
+-    try latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 3, 22, 192, 64, 512);
++    try latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 3, 22, 192, 64, 512, false);
+     try t.expectEqual(Seen{ .id = mla_ids.absorb_q_192, .grid = .{ 22, 16, 1 }, .block = 128, .shared = 0, .args = args16(&.{ 0x10, 0x20, 0x30, 3, 22, 3, 256, 576 }) }, Launch.seen[0]);
+     try t.expectEqual(@as(usize, 1), Launch.n);
+     Launch.n = 0;
+@@ -213,9 +226,9 @@ test "GLM latent: full GLM-5.3's 576-wide rows take cuda.mla's absorb_q_192 and
+     try t.expectError(error.LatentShape, latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0x55, .{}, 0x70, p, 0x80, 0x90, 3, 22, latent.roped_row, 1, 0.0625, 16));
+     try t.expectError(error.LatentShape, latent.attentionFormat(set, f.stream(), 0x40, 0x50, 0, .{}, 0x70, p, 0x80, 0x90, 3, 22, 544, 1, 0.0625, 16));
+     const flash_set: glue.Set = .{ .glue = &f.ks };
+-    try t.expectError(error.NoRopedKernels, latent.absorbQ(flash_set, f.stream(), 0x10, 0x20, 0x30, 3, 22, 192, 64, 512));
++    try t.expectError(error.NoRopedKernels, latent.absorbQ(flash_set, f.stream(), 0x10, 0x20, 0x30, 3, 22, 192, 64, 512, false));
+     try t.expectError(error.NoRopedKernels, latent.sparseAttention(flash_set, f.stream(), 0x40, 0x50, .{}, 0xa0, 0xb0, 2048, p, 0x80, 3, 22, latent.roped_row, 0.0625));
+-    try t.expectError(error.LatentShape, latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 3, 22, 256, 64, 512));
++    try t.expectError(error.LatentShape, latent.absorbQ(set, f.stream(), 0x10, 0x20, 0x30, 3, 22, 256, 64, 512, false));
+     try t.expectEqual(@as(usize, 0), Launch.n);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+index 5c6f1013e..21f674db1 100644
+--- a/zig/src/families/glm/cuda_loop.zig
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -29,7 +29,7 @@ pub fn refused(c: *const cfg.Config, layers: usize, o: anytype) !void {
+     if (!has(c)) return;
+     const s = &o.settings;
+     if (s.pages or s.kv8 or s.solo or s.pair or s.graphs or s.kv_host != 0 or s.kv_split) return error.LoopSetting;
+-    if (s.dense_bits != 16 or s.head_bits != 16) return error.LoopSetting;
++    if (s.head_bits != 16 or (s.dense_bits != 16 and !(c.fitq and s.dense_bits == 8))) return error.LoopSetting;
+     if (layers != c.layers and layers > c.loop.prelude + c.loop.body) return error.LoopCutShort; // a cut inside the coda
+ }
+ 
+@@ -269,7 +269,7 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r:
+     try keyLists(k, stream, r, j, rows);
+     try latent.sparseAttentionFormat(k.set, stream, s.qa, first, 0, .{}, s.tokens, s.counts, c.keyWidth() + c.loop.window, s.partials, s.ol, rows, l.heads, l.row(), l.scale());
+     dsa_block.windowMark(k, stream, .attend);
+-    try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
++    try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw, l.kv_b8);
+ }
+ 
+ /// Looped layer `j`'s second cycle's key lists for the pass's rows into the scratch's token lists (tf_glm_loop_tokens).
+@@ -342,6 +342,14 @@ test "GLM-5.4 config: each setting the loop does not carry is refused, weights p
+     const flash: cfg.Config = .{ .layers = 78 };
+     try refused(&c, 78, &O{});
+     try refused(&c, 54, &O{});
++    var fitq = c; // a FITQ folder's bf16 linears may load at 8 bits, and at no other width
++    fitq.fitq = true;
++    var packed8: O = .{};
++    packed8.settings.dense_bits = 8;
++    try refused(&fitq, 78, &packed8);
++    try std.testing.expectError(error.LoopSetting, refused(&c, 78, &packed8));
++    packed8.settings.dense_bits = 6;
++    try std.testing.expectError(error.LoopSetting, refused(&fitq, 78, &packed8));
+     try std.testing.expectError(error.LoopCutShort, refused(&c, 55, &O{}));
+     var each: [9]O = @splat(.{});
+     each[0].settings.dense_bits = 4;
+diff --git a/zig/src/families/glm/cuda_mtp_shared.zig b/zig/src/families/glm/cuda_mtp_shared.zig
+index 1bde6e577..53f137e20 100644
+--- a/zig/src/families/glm/cuda_mtp_shared.zig
++++ b/zig/src/families/glm/cuda_mtp_shared.zig
+@@ -74,7 +74,7 @@ pub fn mtpMode(f: *const fw.Forward, ids: []const i32, hidden: []const u64, prop
+             }
+         }
+         if (k_prop > 0) {
+-            try latent.expandV(f.set(), f.stream, b.dsa.ol, a.wv, b.dsa.vn, prop_rows, a.heads, a.dv, a.lw);
++            try latent.expandV(f.set(), f.stream, b.dsa.ol, a.wv, b.dsa.vn, prop_rows, a.heads, a.dv, a.lw, a.kv_b8);
+             try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, prop_rows, fw.Forward.slot(r, prop_rows));
+         }
+     }
+diff --git a/zig/src/families/glm/cuda_shared.zig b/zig/src/families/glm/cuda_shared.zig
+index 897860733..d069d0fba 100644
+--- a/zig/src/families/glm/cuda_shared.zig
++++ b/zig/src/families/glm/cuda_shared.zig
+@@ -91,7 +91,7 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di:
+                 }
+                 try dsa_block.attend(.{ .set = f.set(), .ops = f.m.ops(), .columns = f.dsaColumns(r) }, f.stream, a, g.st.caches[di], ds, g.row0, g.rows, g.st.pos_dev, g.st.pos, nch, b.part_rows);
+             }
+-            try latent.expandV(f.set(), f.stream, b.dsa.ol, a.wv, b.dsa.vn, rows, a.heads, a.dv, a.lw);
++            try latent.expandV(f.set(), f.stream, b.dsa.ol, a.wv, b.dsa.vn, rows, a.heads, a.dv, a.lw, a.kv_b8);
+             if (out) |o| try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, o);
+         },
+     }
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index c23ae1e0d..4100575d0 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -40,7 +40,7 @@ pub const MtpLoad = enum { none, draft_only, full };
+ pub const Mtp = struct { enorm: u64, hnorm: u64, eh: projection.Proj, norm: u64, layer: Layer, draft: @import("cuda_tfq3.zig").DraftHead };
+ 
+ /// The kernels a load runs: affine4_pack's tf_pack_dense, the FP8 lane, and the MTP head's quantizers and 4-bit tiling.
+-pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null, mul1: ?*@import("cuda_mul1.zig").Runtime = null };
++pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null, mul1: ?*@import("cuda_mul1.zig").Runtime = null, kv_b8: bool = false };
+ 
+ /// A loaded tensor by the Python family's attribute path, for digests against its weights.
+ pub const Named = struct { name: []u8, ptr: u64, len: usize };
+-- 
+2.53.0
+

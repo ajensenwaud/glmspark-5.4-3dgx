@@ -1,0 +1,4 @@
+scripts/local.sh
+logs/
+*.part
+__pycache__/

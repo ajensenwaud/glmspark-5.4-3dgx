@@ -1,0 +1,736 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:18:09 +1100
+Subject: [PATCH] glm: read FITQ tiles in pairs, and share each expert evenly
+
+- The loader stores a tile's words so a lane reads both of its steps' words at once: 4-bit layers 99 to 85 us, experts 495 to 485.
+- FITQ's gate and up take one launch, as EXL3's do.
+- On three ranks an expert's extra 128-block goes round by expert, not by layer, so no rank waits for the one with more.
+- GLM-5.4 on three GB10s, mixed questions: 27.3 to 28.4 tok/s; at 124,000 tokens 22.1 to 24.3. The EXL3 kernels compile to the same code.
+---
+ zig/kernels/cuda/exl3_decode.cuh             | 11 ++-
+ zig/kernels/cuda/exl3_fitq_prompt.cuh        |  8 +-
+ zig/kernels/cuda/exl3_grouped.cuh            | 14 ++-
+ zig/kernels/cuda/exl3_linear.cu              | 29 ++++---
+ zig/kernels/cuda/exl3_prompt_exact.cuh       | 17 ++--
+ zig/kernels/cuda/fitq2_lane.cuh              | 43 +++++++++-
+ zig/src/cuda/exl3.zig                        | 10 +--
+ zig/src/cuda/exl3_dense_test.zig             |  5 +-
+ zig/src/cuda/exl3_experts.zig                |  2 +-
+ zig/src/cuda/exl3_prompt.zig                 | 12 ++-
+ zig/src/families/glm/config_dsa.zig          | 14 +++
+ zig/src/families/glm/cuda_exl3.zig           |  7 +-
+ zig/src/families/glm/cuda_fitq_load.zig      | 64 ++++++++++----
+ zig/src/families/glm/cuda_fitq_load_test.zig | 89 ++++++++++++++------
+ zig/src/families/glm/cuda_mul1_test.zig      |  4 +-
+ zig/src/families/glm/cuda_shard.zig          |  6 ++
+ zig/src/families/glm/cuda_weights.zig        |  2 +-
+ 17 files changed, 252 insertions(+), 85 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_decode.cuh b/zig/kernels/cuda/exl3_decode.cuh
+index 160ed0fda..5e2d16fc8 100644
+--- a/zig/kernels/cuda/exl3_decode.cuh
++++ b/zig/kernels/cuda/exl3_decode.cuh
+@@ -25,6 +25,9 @@ template <> struct FitqOf<FITQ + 10> { using C = tf_fitq2::Fq5; };
+ template <> struct FitqOf<FITQ + 12> { using C = tf_fitq2::Fq6; };
+ template <> struct FitqOf<FITQ + 16> { using C = tf_fitq2::Plain8; };
+ 
++// A FITQ expert's entry in its width table: the code, then the 128-blocks of the split axis this rank holds of it.
++__host__ __device__ constexpr int blocks_held(int entry) { return entry >> 8; }
++
+ // Where lane t of a row's four finds its two pairs of a k step's 16 inputs: the mma's own order, or FITQ's.
+ template <int K2>
+ __host__ __device__ constexpr int input_at(int t) { return K2 > FITQ ? tf_fitq2::INPUT_STEP * t : 2 * t; }
+@@ -85,9 +88,13 @@ __device__ __forceinline__ uint32_t ldg_stream_u32(const uint32_t* p) { return t
+ template <int K2>
+ __device__ __forceinline__ void ldg_lane_words(const uint32_t* tile, int lane, uint32_t (&w)[lane_words<K2>()]) {
+     if constexpr (K2 > FITQ) {
++        using C = typename FitqOf<K2>::C;
++        if constexpr (C::PLAIN) {
+ #pragma unroll
+-        for (int i = 0; i < lane_words<K2>(); ++i)
+-            w[i] = ldg_stream_u32(tile + tf_fitq2::word_at<typename FitqOf<K2>::C>(lane, i));
++            for (int i = 0; i < lane_words<K2>(); ++i) w[i] = ldg_stream_u32(tile + tf_fitq2::word_at<C>(lane, i));
++        } else {
++            tf_fitq2::read_pairs<C>([&](int at) { return tf_common::ld_nc2(tile + at); }, lane, w);
++        }
+         return;
+     }
+     int word, offset;
+diff --git a/zig/kernels/cuda/exl3_fitq_prompt.cuh b/zig/kernels/cuda/exl3_fitq_prompt.cuh
+index 5c98142d9..50bff9df9 100644
+--- a/zig/kernels/cuda/exl3_fitq_prompt.cuh
++++ b/zig/kernels/cuda/exl3_fitq_prompt.cuh
+@@ -18,14 +18,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_fitq(cons
+         const half* __restrict__ Xu, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+-        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* held) {
+     prompt_gu_exact<tf_exl3::FITQ + 4, CB_MUL1>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N,
+-                                                xdiv, limit, act_mode, skip);
++                                                xdiv, limit, act_mode, skip, held);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_fitq(const half* __restrict__ Xd,
+         const uint64_t* __restrict__ Td, const int* __restrict__ items, const int* __restrict__ counts,
+         const int* __restrict__ members, const half* __restrict__ svh_d, float* __restrict__ y, int K, int D,
+-        int skip) {
+-    tdown_exact<tf_exl3::FITQ + 5, CB_MUL1>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
++        int skip, const int* held) {
++    tdown_exact<tf_exl3::FITQ + 5, CB_MUL1>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, held);
+ }
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index 757ed5d13..e50f937c6 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -125,7 +125,17 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+     const int k2 = mat ? a.k2_1[e] : a.k2_0[e];
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int g = lane >> 2, t = lane & 3;
+-    const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4); // row stride of the trellis, in tiles
++    int NTILES = a.ns > 0 ? a.ns : (a.n >> 4); // row stride of the trellis, in tiles
++    int K = a.k;
++    if constexpr (FIXED_K2 > FITQ) { // an expert's own share: of its outputs (gate and up), or of its inputs (down)
++        const int held = blocks_held(k2);
++        if (a.mats == 2) {
++            if (nblock * NT >= 8 * held) return;
++            NTILES = 8 * held;
++        } else {
++            K = 128 * held;
++        }
++    }
+ 
+     __shared__ int rows_sh[M];
+     if (threadIdx.x < M) {
+@@ -150,7 +160,7 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+         x0[m] = X + (size_t)(r0[m] < 0 ? 0 : r0[m]) * a.k + input_at<FIXED_K2>(t);
+         x1[m] = X + (size_t)(r1[m] < 0 ? 0 : r1[m]) * a.k + input_at<FIXED_K2>(t);
+     }
+-    const int per_warp = (a.k >> 4) / a.sk / W;
++    const int per_warp = (K >> 4) / a.sk / W;
+     const int kt0 = split * (per_warp * W) + warp * per_warp;
+     const int nt0 = nblock * NT;
+ 
+diff --git a/zig/kernels/cuda/exl3_linear.cu b/zig/kernels/cuda/exl3_linear.cu
+index 58b530db6..95b815024 100644
+--- a/zig/kernels/cuda/exl3_linear.cu
++++ b/zig/kernels/cuda/exl3_linear.cu
+@@ -92,11 +92,18 @@ template <int K2>
+ __device__ __forceinline__ void load_step(const uint32_t* step, int lane, uint32_t (&raw)[8 * lane_words<K2>()]) {
+     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+     if constexpr (K2 > FITQ) {
++        using C = typename FitqOf<K2>::C;
+ #pragma unroll
+-        for (int j = 0; j < 8; ++j)
++        for (int j = 0; j < 8; ++j) {
++            const uint32_t* tile = step + j * TW;
++            if constexpr (C::PLAIN) {
+ #pragma unroll
+-            for (int q = 0; q < LW; ++q)
+-                raw[j * LW + q] = __ldg(step + j * TW + tf_fitq2::word_at<typename FitqOf<K2>::C>(lane, q));
++                for (int q = 0; q < LW; ++q) raw[j * LW + q] = __ldg(tile + tf_fitq2::word_at<C>(lane, q));
++            } else {
++                tf_fitq2::read_pairs<C>([&](int at) { return __ldg(reinterpret_cast<const uint2*>(tile + at)); }, lane,
++                                        raw + j * LW);
++            }
++        }
+         return;
+     }
+     int word, offset;
+@@ -479,14 +486,14 @@ struct GroupArgs {
+ __device__ __forceinline__ int group_member(const tf_exl3::GroupArgs& g, int b) {
+     return b < g.ends[0] ? 0 : b < g.ends[1] ? 1 : 2;
+ }
+-extern "C" __global__ void __launch_bounds__(128) tf_exl3_group_8_2_4(tf_exl3::GroupArgs g) {
+-    const int b = blockIdx.x, i = group_member(g, b);
+-    tf_exl3::linear_body<8, 2, 4>(g.l[i], b - (i ? g.ends[i - 1] : 0));
+-}
+-extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_8_2_8(tf_exl3::GroupArgs g) {
+-    const int b = blockIdx.x, i = group_member(g, b);
+-    tf_exl3::linear_body<8, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
+-}
++#define TF_EXL3_GROUP(K2, WK)                                                                                     \
++    extern "C" __global__ void __launch_bounds__((WK) * 32) tf_exl3_group_##K2##_2_##WK(tf_exl3::GroupArgs g) { \
++        const int b = blockIdx.x, i = group_member(g, b);                                                      \
++        tf_exl3::linear_body<K2, 2, WK>(g.l[i], b - (i ? g.ends[i - 1] : 0));                                  \
++    }
++TF_EXL3_GROUP(8, 4) TF_EXL3_GROUP(8, 8)
++TF_EXL3_GROUP(72, 4) TF_EXL3_GROUP(72, 8) // FITQ's 4 bits
++#undef TF_EXL3_GROUP
+ // A visit's projections (Inkling 2: q, gate, r, k, v): up to five layers of one K, each its own input rows and scales.
+ struct RotGroup5Args {
+     const void* x[5];
+diff --git a/zig/kernels/cuda/exl3_prompt_exact.cuh b/zig/kernels/cuda/exl3_prompt_exact.cuh
+index e0cfccbeb..d759b7896 100644
+--- a/zig/kernels/cuda/exl3_prompt_exact.cuh
++++ b/zig/kernels/cuda/exl3_prompt_exact.cuh
+@@ -39,7 +39,7 @@ __device__ __forceinline__ void tgateup_exact(const half* __restrict__ Xg, const
+         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items,
+         const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_g,
+         const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, int K, int N,
+-        int xdiv, float limit, int act_mode, unsigned char* smem_raw, int* rows_sh) {
++        int xdiv, float limit, int act_mode, unsigned char* smem_raw, int* rows_sh, int held) {
+     const int cb = blockIdx.x, item = blockIdx.y;
+     const int e = items[3 * item], first = items[3 * item + 1], cnt = items[3 * item + 2];
+     if (threadIdx.x < E_TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
+@@ -50,7 +50,7 @@ __device__ __forceinline__ void tgateup_exact(const half* __restrict__ Xg, const
+     constexpr int SH = gu_stage_halves<XR, K2>(), TW = tile_words<K2>(), PIECES = TW / 4;
+     constexpr int STAGE_BYTES = GU_STAGES * gu_stage_halves<2 * E_TPM, K2>() * 2;
+     const int chunks = K / GU_TBK, sk = (K & 255) == 0 ? 4 : ((K & 127) == 0 ? 2 : 1);
+-    const int per_warp_kt = (K >> 4) / (sk * 4), NTILES = N >> 4, nblocks = (cnt + 15) >> 4;
++    const int per_warp_kt = (K >> 4) / (sk * 4), NTILES = held >> 4, nblocks = (cnt + 15) >> 4;
+     const uint32_t* T0 = reinterpret_cast<const uint32_t*>(Tg[e]);
+     const uint32_t* T1 = reinterpret_cast<const uint32_t*>(Tu[e]);
+     half* stage = reinterpret_cast<half*>(smem_raw);
+@@ -224,7 +224,7 @@ __device__ __forceinline__ void tgateup_exact(const half* __restrict__ Xg, const
+ template <int K2, int CB>
+ __device__ __forceinline__ void tdown_exact(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+-        const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip) {
++        const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip, const int* held = nullptr) {
+     const int cb = blockIdx.x, item = blockIdx.y;
+     if (item >= counts[0]) return;
+     const int e = items[3 * item];
+@@ -236,7 +236,8 @@ __device__ __forceinline__ void tdown_exact(const half* __restrict__ Xd, const u
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     constexpr int SH = E_TPM * TXS + 2 * twords<K2>(), TW = tile_words<K2>(), PIECES = TW / 4;
+-    const int chunks = K / TBK, per_warp_kt = (K >> 4) / 4, NTILES = D >> 4, nblocks = (cnt + 15) >> 4;
++    const int own = held ? 128 * blocks_held(held[e]) : K; // the inputs this rank holds of the expert
++    const int chunks = own / TBK, per_warp_kt = (own >> 4) / 4, NTILES = D >> 4, nblocks = (cnt + 15) >> 4;
+     const uint32_t* T0 = reinterpret_cast<const uint32_t*>(Td[e]);
+     half* stage = reinterpret_cast<half*>(smem_raw);
+     float sub[TMT][E_TNB][4], sp[TMT][E_TNB][4];
+@@ -353,14 +354,16 @@ __device__ __forceinline__ void prompt_gu_exact(const half* __restrict__ Xg, con
+         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items,
+         const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_g,
+         const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, int K, int N,
+-        int xdiv, float limit, int act_mode, int skip) {
++        int xdiv, float limit, int act_mode, int skip, const int* held = nullptr) {
+     const int item = blockIdx.y;
+     if (item >= counts[0]) return;
+     const int e = items[3 * item];
+     if (e == skip) return;
++    const int own = held ? 128 * blocks_held(held[e]) : N; // the outputs this rank holds of the expert
++    if (held && (int)blockIdx.x * 128 >= own) return;
+     __shared__ __align__(16) unsigned char smem_raw[gu_exact_smem<K2>()];
+     __shared__ int rows_sh[E_TPM];
+-    if (xdiv > 1) tgateup_exact<E_TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+-    else tgateup_exact<2 * E_TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
++    if (xdiv > 1) tgateup_exact<E_TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, own);
++    else tgateup_exact<2 * E_TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, own);
+ }
+ }  // namespace tf_exl3_prompt
+diff --git a/zig/kernels/cuda/fitq2_lane.cuh b/zig/kernels/cuda/fitq2_lane.cuh
+index 303b3b013..71255c3b9 100644
+--- a/zig/kernels/cuda/fitq2_lane.cuh
++++ b/zig/kernels/cuda/fitq2_lane.cuh
+@@ -53,17 +53,52 @@ __host__ __device__ constexpr int step_words() { return C::PLAIN ? 1 : 2 + (C::F
+ template <class C>
+ __host__ __device__ constexpr int lane_words() { return 2 * step_words<C>(); }
+ 
++// Where the loader puts a tile's stored word i (cuda_fitq_load.zig's pairWords): the ring's halves word by word side
++// by side, and the fine bits' halves too. A lane's two steps are half a ring apart, so each of its reads is one pair.
++template <class C>
++__host__ __device__ constexpr int paired(int i) {
++    const int base = i < C::WC ? 0 : C::WC, half = i < C::WC ? C::KSC : 4 * C::FB, j = i - base;
++    return base + (j < half ? 2 * j : 2 * (j - half) + 1);
++}
++
+ // The tile's word that `lane` reads as its i-th (i < lane_words): one output's step, then the other's.
+ template <class C>
+-__host__ __device__ __forceinline__ int word_at(int lane, int i) {
++__host__ __device__ constexpr int word_at(int lane, int i) {
+     const int t = step_of(lane, i / step_words<C>()), j = i % step_words<C>();
+     if constexpr (C::PLAIN) {
+         return t;
+     } else {
+-        if (j < 2) return ((first_bit<C>(t) >> 5) + j) % C::WC;
+-        if (C::FB != 3) return C::WC + t * C::FB / 8;
++        if (j < 2) return paired<C>(((first_bit<C>(t) >> 5) + j) % C::WC);
++        if (C::FB != 3) return paired<C>(C::WC + t * C::FB / 8);
+         const int s = t & 7;                                // 3 fine bits: steps 6 and 7 of 8 span two of three words
+-        return C::WC + 3 * (t >> 3) + (s < 6 ? s >> 1 : s - 6 + j - 2);
++        return paired<C>(C::WC + 3 * (t >> 3) + (s < 6 ? s >> 1 : s - 6 + j - 2));
++    }
++}
++
++// Every lane's words i and i + step_words are one aligned pair, turned round only in word 0 of the first steps. (Step
++// 31's second word is turned round too, and never used: its window ends on a word.)
++template <class C>
++__host__ __device__ constexpr bool pairs_hold() {
++    for (int l = 0; l < 32; ++l)
++        for (int i = 0; i < step_words<C>(); ++i) {
++            const int p = word_at<C>(l, i);
++            if ((p ^ 1) != word_at<C>(l, i + step_words<C>())) return false;
++            if (i > 0 && (p & 1) && !(i == 1 && (first_bit<C>(step_of(l, 0)) & 31) == 0)) return false;
++        }
++    return true;
++}
++
++// A lane's words of a tile, a pair a read; pair(at) reads words at and at + 1 (at even).
++template <class C, class Pair>
++__device__ __forceinline__ void read_pairs(Pair pair, int lane, uint32_t* w) {
++    static_assert(pairs_hold<C>());
++#pragma unroll
++    for (int i = 0; i < step_words<C>(); ++i) {
++        const int p = word_at<C>(lane, i);
++        const uint2 u = pair(p & ~1);
++        const bool turned = i == 0 && (p & 1);
++        w[i] = turned ? u.y : u.x;
++        w[i + step_words<C>()] = turned ? u.x : u.y;
+     }
+ }
+ 
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index 0963451a0..4f0e31b0c 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -182,7 +182,7 @@ pub const Linear = struct {
+     fns: [variants.len]Function,
+     rot_in: Function,
+     mpg: [mpg_variants.len]Function = undefined,
+-    group: [2]Function = undefined, // tf_exl3_group_8_2_{4,8}: projection groups of 4-bit mul1 layers
++    group: [2][2]Function = undefined, // tf_exl3_group_{8,72}_2_{4,8}: projection groups of 4-bit mul1 and FITQ layers
+     rot_group: Function = undefined,
+     wc: [wc_variants.len]Function = undefined,
+     /// 17-128 rows of 4- and 6-bit mul1 layers on linear_wc (false: the mid-M kernels; the same bits either way).
+@@ -209,7 +209,7 @@ pub const Linear = struct {
+             l.wc[i] = try l.mod.function(std.fmt.comptimePrint("tf_exl3_wc_{d}_{d}_{d}_{d}", .{ v.halves, v.mt, v.ks, @intFromBool(v.fold) }));
+             try l.wc[i].allowDynamicShared(wcShared(v));
+         }
+-        l.group = .{ try l.mod.function("tf_exl3_group_8_2_4"), try l.mod.function("tf_exl3_group_8_2_8") };
++        inline for (&l.group, .{ "8", "72" }) |*g, k2| g.* = .{ try l.mod.function("tf_exl3_group_" ++ k2 ++ "_2_4"), try l.mod.function("tf_exl3_group_" ++ k2 ++ "_2_8") };
+         l.rot_group = try l.mod.function("tf_exl3_rot_group");
+         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
+         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
+@@ -331,17 +331,17 @@ pub const Linear = struct {
+         var ga: launch_.Args = .{};
+         ga.add(g);
+         const wk = planOf(ws[0]).wk;
+-        try launch_.launch(l.group[if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
++        try launch_.launch(l.group[@intFromBool(ws[0].halves > fitq)][if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+     }
+ };
+ 
+-/// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
++/// Members one group launch takes: 2 or 3 4-bit layers, all mul1 or all FITQ, of one K and one warp count, at 1 to 16 rows.
+ pub fn groupable(ws: []const Weight, m: usize) bool {
+     if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;
+     const wk = planOf(ws[0]).wk;
+     if (wk != 4 and wk != 8) return false;
+     for (ws) |w| {
+-        if (w.halves != 8 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
++        if ((w.halves != 8 and w.halves != fitq + 8) or w.halves != ws[0].halves or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
+         if (w.k % 128 != 0 or w.n % 128 != 0 or (w.k / 16) % (planOf(w).sk * wk) != 0) return false;
+     }
+     return true;
+diff --git a/zig/src/cuda/exl3_dense_test.zig b/zig/src/cuda/exl3_dense_test.zig
+index 9c5f86fdf..d483f366f 100644
+--- a/zig/src/cuda/exl3_dense_test.zig
++++ b/zig/src/cuda/exl3_dense_test.zig
+@@ -41,7 +41,7 @@ test "wcPick: 4- and 6-bit mul1 rows from min_rows to 128, the tile linear.cu's
+     try expectEqual(@as(?usize, null), exl3.wcPick(mcg, 64, p.sk, p.wk, 17));
+ }
+ 
+-test "groupable: two or three 4-bit mul1 layers of one K and one warp count, 1 to 16 rows" {
++test "groupable: two or three 4-bit layers of one format, K and one warp count, 1 to 16 rows" {
+     const gate = weight(5120, 17408, 8);
+     try std.testing.expect(exl3.groupable(&.{ gate, gate }, 1));
+     try std.testing.expect(exl3.groupable(&.{ gate, gate }, 16));
+@@ -54,6 +54,9 @@ test "groupable: two or three 4-bit mul1 layers of one K and one warp count, 1 t
+     try std.testing.expect(!exl3.groupable(&.{ weight(5120, 12288, 8), weight(5120, 1024, 8) }, 8)); // 8 warps and 4
+     try std.testing.expect(!exl3.groupable(&.{ gate, weight(5120, 17408, 12) }, 8)); // 6-bit
+     try std.testing.expect(!exl3.groupable(&.{ gate, weight(6144, 17408, 8) }, 8)); // another K
++    const fitq = weight(5120, 17408, exl3.fitq + 8); // FITQ's 4 bits: a group of its own
++    try std.testing.expect(exl3.groupable(&.{ fitq, fitq }, 3));
++    try std.testing.expect(!exl3.groupable(&.{ gate, fitq }, 3));
+ }
+ 
+ fn release(de: *exl3.Dense) void {
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 3b6f11d18..6de7e29aa 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -24,7 +24,7 @@ pub const Layer = struct {
+     gate: u64, // int64 [E], one trellis pointer per expert
+     up: u64,
+     down: u64,
+-    gate_k2: u64, // int32 [E], half-bits a value (2 * bits)
++    gate_k2: u64, // int32 [E], half-bits a value (2 * bits); FITQ: + 256 * the 128-blocks of `width` held of the expert
+     up_k2: u64,
+     down_k2: u64,
+     suh_g: u64, // fp16 [E, D]
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index fb1d6a71a..3a02217ce 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -136,16 +136,20 @@ pub const Kernels = struct {
+         }
+         const items = grouped.maxItems(pairs, count, row_tile);
+         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
+-        if (l.codebook == .mul1) {
+-            try go(if (w.gu > fitq) k.fitq.?[1] else if (w.gu == 4) k.gateup_mul1_k4.? else k.gateup_mul1.?, s, .{ l.width / 128, items, 1 }, 256, gu);
++        if (w.gu > fitq) {
++            try go(k.fitq.?[1], s, .{ l.width / 128, items, 1 }, 256, gu ++ .{l.gate_k2});
++        } else if (l.codebook == .mul1) {
++            try go(if (w.gu == 4) k.gateup_mul1_k4.? else k.gateup_mul1.?, s, .{ l.width / 128, items, 1 }, 256, gu);
+         } else if (built(w.gu)) {
+             try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu);
+         } else for (k.gateup_m, mixed_widths) |f, k2| { // a launch a width the layer has
+             if (l.mixed_gu & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.width / 128, items, 1 }, 256, gu ++ .{l.gate_k2});
+         }
+         const dn = .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id };
+-        if (l.codebook == .mul1) {
+-            try go(if (w.d > fitq) k.fitq.?[2] else if (w.d == 5) k.down_mul1_k5.? else k.down_mul1.?, s, .{ l.dims / 256, items, 1 }, 256, dn);
++        if (w.d > fitq) {
++            try go(k.fitq.?[2], s, .{ l.dims / 256, items, 1 }, 256, dn ++ .{l.down_k2});
++        } else if (l.codebook == .mul1) {
++            try go(if (w.d == 5) k.down_mul1_k5.? else k.down_mul1.?, s, .{ l.dims / 256, items, 1 }, 256, dn);
+         } else if (built(w.d)) {
+             try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, dn);
+         } else for (k.down_m, mixed_widths) |f, k2| {
+diff --git a/zig/src/families/glm/config_dsa.zig b/zig/src/families/glm/config_dsa.zig
+index 376903e52..bb2dd77a9 100644
+--- a/zig/src/families/glm/config_dsa.zig
++++ b/zig/src/families/glm/config_dsa.zig
+@@ -222,6 +222,20 @@ test "full GLM-5.3 at TP=3: each layer's expert rows tile 2048 once; the 768-row
+     }
+     try testing.expectEqual([3]usize{ 26 * 768 + 50 * 640, 25 * 768 + 51 * 640, 25 * 768 + 51 * 640 }, rows);
+     try testing.expectEqual(@as(usize, 768), (try shard.Share.of(&c, 2, 3)).moeMost(&c));
++    // FITQ cuts each expert for itself: every expert tiles 2048 once, and a layer's 256 leave the ranks a block apart
++    for ([_]usize{ 3, 77 }) |i| {
++        var held: [3]usize = @splat(0);
++        for (0..c.experts) |e| {
++            var sum: usize = 0;
++            for (0..3) |r| {
++                const cut = try (try shard.Share.of(&c, r, 3)).moeExpert(&c, i, e);
++                held[r] += cut.len();
++                sum += cut.len();
++            }
++            try testing.expectEqual(@as(usize, 2048), sum);
++        }
++        try testing.expect(std.mem.max(usize, &held) - std.mem.min(usize, &held) <= 128);
++    }
+     const flash = cfg.Config{};
+     try testing.expectEqual((try shard.Share.of(&flash, 0, 3)).moe, try (try shard.Share.of(&flash, 0, 3)).moeAt(&flash, 7));
+ }
+diff --git a/zig/src/families/glm/cuda_exl3.zig b/zig/src/families/glm/cuda_exl3.zig
+index 9b47d89e2..fe520a07b 100644
+--- a/zig/src/families/glm/cuda_exl3.zig
++++ b/zig/src/families/glm/cuda_exl3.zig
+@@ -161,7 +161,12 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
+ 
+ /// `load` for experts whose every projection carries `book`'s marker (mcg or mul1); others are refused.
+ pub fn loadAs(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Span, mixed: bool, book: Codebook) !Experts {
+-    if (@hasField(@TypeOf(L.*), "fitq")) if (L.fitq) |p| return @import("cuda_fitq_load.zig").experts(L, p, i, count, dims, inter, cut);
++    if (@hasField(@TypeOf(L.*), "fitq")) if (L.fitq) |p| {
++        const cuts = try L.gpa.alloc(Span, count);
++        defer L.gpa.free(cuts);
++        for (cuts, 0..) |*c, e| c.* = try L.w.share.moeExpert(&L.w.config, i, e);
++        return @import("cuda_fitq_load.zig").experts(L, p, i, dims, inter, cuts);
++    };
+     if (dims % 128 != 0 or cut.lo % 128 != 0 or cut.hi % 128 != 0) return error.UnreadableExl3;
+     const want = magic(book) orelse return error.UnreadableExl3;
+     const width = cut.len();
+diff --git a/zig/src/families/glm/cuda_fitq_load.zig b/zig/src/families/glm/cuda_fitq_load.zig
+index fbf6ad80a..e60cfaea3 100644
+--- a/zig/src/families/glm/cuda_fitq_load.zig
++++ b/zig/src/families/glm/cuda_fitq_load.zig
+@@ -1,4 +1,4 @@
+-//! FITQ 2.0 projections and experts for the EXL3 kernels: the tiles as stored, each scale folded with its output's sign.
++//! FITQ 2.0 projections and experts for the EXL3 kernels: tiles with their words paired, scales with their outputs' signs.
+ //! Includes or derived from FITQ by Morrowmake, https://github.com/Morrowmake/fitq, Apache-2.0 / CC-BY-4.0.
+ const std = @import("std");
+ const core = @import("core");
+@@ -74,11 +74,30 @@ fn whole(s: Span, k: usize) !void {
+     if (s.lo % block != 0 or s.hi % block != 0 or s.lo >= s.hi or s.hi > k) return error.Exl3Shape;
+ }
+ 
+-/// The tiles of inputs `ks` and outputs `ns` onto the host bytes, K-major as stored.
++/// One tile's words where fitq2_lane.cuh's `paired` finds them: a ring's two halves word by word, then the fine bits'
++/// two halves, so a lane reads both of its steps' words side by side.
++pub fn pairWords(h: u32, out: []align(1) u32, in: []align(1) const u32) void {
++    const ring: usize = if (h == cuda.exl3.fitq + 5) 20 else 16; // 2.5 bits; 2, 4 and 6
++    for ([_][2]usize{ .{ 0, ring }, .{ ring, in.len } }) |p| {
++        const half = (p[1] - p[0]) / 2;
++        for (in[p[0]..][0..half], in[p[0] + half ..][0..half], 0..) |a, b, i| {
++            out[p[0] + 2 * i] = a;
++            out[p[0] + 2 * i + 1] = b;
++        }
++    }
++}
++
++/// The tiles of inputs `ks` and outputs `ns` onto the host bytes, K-major as stored, each one's words paired.
+ fn tiles(L: anytype, bytes: []const u8, h: u32, n: usize, ks: Span, ns: Span) !void {
+-    const tile = cuda.exl3.tileWords(h) * 4;
+-    const row = n / 16 * tile;
+-    for (ks.lo / 16..ks.hi / 16) |kt| try L.host.appendSlice(L.gpa, bytes[kt * row + ns.lo / 16 * tile .. kt * row + ns.hi / 16 * tile]);
++    const words = cuda.exl3.tileWords(h);
++    const row = n / 16 * words;
++    const in = std.mem.bytesAsSlice(u32, bytes);
++    const out = std.mem.bytesAsSlice(u32, try L.host.addManyAsSlice(L.gpa, ks.len() / 16 * (ns.len() / 16) * words * 4));
++    var at: usize = 0;
++    for (ks.lo / 16..ks.hi / 16) |kt| for (ns.lo / 16..ns.hi / 16) |nt| {
++        pairWords(h, out[at..][0..words], in[kt * row + nt * words ..][0..words]);
++        at += words;
++    };
+ }
+ 
+ /// plain8's rows [N, K] as tiles: output by output, its 16 inputs in order (fitq2_lane.cuh's Plain8).
+@@ -152,9 +171,15 @@ pub fn beside(L: anytype, p: anytype, comptime first: []const u8, comptime secon
+ }
+ 
+ /// An expert's gate and up are one record, `gate_up`: gate's outputs, then up's.
+-/// Layer `i`'s experts by `cut_`'s tile columns (gate, up) and rows (down): cuda_exl3.loadAs's, one width a projection.
+-pub fn experts(L: anytype, p: anytype, i: u32, count: usize, dims: usize, inter: usize, cut_: Span) !exl3.Experts {
+-    try whole(cut_, inter);
++/// Layer `i`'s experts, each by its own cut of tile columns (gate, up) and rows (down), one width a projection. The
++/// scales and signs are in rows of the widest cut; the width table says how many blocks an expert has (blocks_held).
++pub fn experts(L: anytype, p: anytype, i: u32, dims: usize, inter: usize, cuts: []const Span) !exl3.Experts {
++    const count = cuts.len;
++    var most: usize = 0;
++    for (cuts) |c| {
++        try whole(c, inter);
++        most = @max(most, c.len());
++    }
+     const all: Span = .{ .lo = 0, .hi = dims };
+     var out: exl3.Experts = undefined;
+     out.codebook = .mul1;
+@@ -168,8 +193,6 @@ pub fn experts(L: anytype, p: anytype, i: u32, count: usize, dims: usize, inter:
+         const k = if (by_cols) dims else inter;
+         const n = if (by_cols) 2 * inter else dims;
+         const from = if (pi == 1) inter else 0; // up's outputs follow gate's
+-        const ks = if (by_cols) all else cut_;
+-        const ns: Span = if (by_cols) .{ .lo = from + cut_.lo, .hi = from + cut_.hi } else all;
+         const name = "layers.{d}.mlp.experts.{d}." ++ proj;
+         const held = try L.gpa.alloc(Parts, count);
+         defer L.gpa.free(held);
+@@ -181,25 +204,32 @@ pub fn experts(L: anytype, p: anytype, i: u32, count: usize, dims: usize, inter:
+                 if (!std.mem.eql(u8, shared orelse s, s)) out.shx = false;
+                 shared = shared orelse s;
+             }
+-            try tiles(L, w.bytes, w.h, n, ks, ns);
++            const c = cuts[e];
++            if (by_cols) try tiles(L, w.bytes, w.h, n, all, .{ .lo = from + c.lo, .hi = from + c.hi }) else try tiles(L, w.bytes, w.h, n, c, all);
+         }
+         widths[pi] = held[0].h;
+-        const base = try L.put("layers.{d}.moe.exl3." ++ tw, .{i});
+-        for (0..count) |e| {
+-            const ptr: u64 = base + e * (ks.len() / 16) * (ns.len() / 16) * cuda.exl3.tileWords(held[0].h) * 4;
++        var ptr: u64 = try L.put("layers.{d}.moe.exl3." ++ tw, .{i});
++        for (cuts) |c| {
+             try L.host.appendSlice(L.gpa, std.mem.asBytes(&ptr));
++            ptr += (c.len() / 16) * (dims / 16) * cuda.exl3.tileWords(held[0].h) * 4;
+         }
+         @field(out, tw) = try L.put("layers.{d}.moe.exl3." ++ tw ++ "_ptrs", .{i});
+-        for (held) |w| try putSigns(L, w.in, ks);
++        for (held, cuts) |w, c| {
++            try putSigns(L, w.in, if (by_cols) all else c);
++            if (!by_cols) try L.host.appendNTimes(L.gpa, 0, (most - c.len()) * 2);
++        }
+         @field(out, su) = try L.put("layers.{d}.moe.exl3." ++ su, .{i});
+-        for (held) |w| try putScales(L, w.r, w.s_row, w.signs, ns);
++        for (held, cuts) |w, c| {
++            try putScales(L, w.r, w.s_row, w.signs, if (by_cols) .{ .lo = from + c.lo, .hi = from + c.hi } else all);
++            if (by_cols) try L.host.appendNTimes(L.gpa, 0, (most - c.len()) * 4);
++        }
+         @field(out, sv) = try L.put("layers.{d}.moe.exl3." ++ sv, .{i});
+     }
+     if (widths[0] != widths[1]) return error.UnsupportedExl3Width;
+     out.uniform_gu = widths[0];
+     out.uniform_d = widths[2];
+     inline for (.{ widths[0], widths[2] }, .{ "k2_gate", "k2_down" }, .{ "k2", "k2_down" }) |h, up, field| {
+-        for (0..count) |_| try L.host.appendSlice(L.gpa, std.mem.asBytes(&@as(i32, @intCast(h))));
++        for (cuts) |c| try L.host.appendSlice(L.gpa, std.mem.asBytes(&@as(i32, @intCast(h | c.len() / block << 8))));
+         @field(out, field) = try L.put("layers.{d}.moe.exl3." ++ up, .{i});
+     }
+     out.k2_up = out.k2;
+diff --git a/zig/src/families/glm/cuda_fitq_load_test.zig b/zig/src/families/glm/cuda_fitq_load_test.zig
+index 878cbf319..7d4c6c449 100644
+--- a/zig/src/families/glm/cuda_fitq_load_test.zig
++++ b/zig/src/families/glm/cuda_fitq_load_test.zig
+@@ -64,11 +64,24 @@ fn signsOf(m: *Mock) ![]const u8 {
+     return bits;
+ }
+ 
++/// Loaded tiles of `halves` back in FITQ's own word order.
++fn stored(m: *const Mock, halves: u32, loaded: []const u8) ![]u8 {
++    const out = try @constCast(m).arena.allocator().dupe(u8, loaded);
++    if (halves == cuda.exl3.fitq + 16) return out; // plain8 has no pairs
++    const words = cuda.exl3.tileWords(halves);
++    var from: [64]u32 = undefined;
++    for (&from, 0..) |*f, i| f.* = @intCast(i);
++    var places: [64]u32 = undefined; // which stored word each loaded one is
++    load.pairWords(halves, places[0..words], from[0..words]);
++    for (0..out.len / 4) |i| out[4 * (i / words * words + places[i % words]) ..][0..4].* = loaded[4 * i ..][0..4].*;
++    return out;
++}
++
+ /// The uploaded weight's value for input `ki` and output `ni` of the cut, rotated as the kernels sum it.
+ fn value(m: *const Mock, w: cuda.exl3.Weight, code: ?codes.Code, ki: usize, ni: usize) !f32 {
+     const words = cuda.exl3.tileWords(w.halves);
+     const at = (ki / 16 * w.stride_k + ni / 128 * w.stride_nb + ni / 16 % 8 * words) * 4;
+-    const tile = (try uploaded(m, w.trellis))[at..][0 .. words * 4];
++    const tile = try stored(m, w.halves, (try uploaded(m, w.trellis))[at..][0 .. words * 4]);
+     const place = ni % 16 * 16 + ki % 16;
+     const scale: f32 = @bitCast(std.mem.readInt(u32, (try uploaded(m, w.svh))[4 * ni ..][0..4], .little));
+     if (code) |c| {
+@@ -88,11 +101,11 @@ test "GLM FITQ: a rank's cut of every width holds the stored weights, scales and
+     for ([_]?codes.Code{ .fq2, .fq2p5, .fq4, .fq6, null }, [_]u32{ 68, 69, 72, 76, 80 }) |code, halves| {
+         f.records.clearRetainingCapacity();
+         try f.add(&m, "p", code, k, n);
+-        const stored = m.tensors.get(if (code == null) "p.weight.q" else "p.weight.streams").?.bytes;
++        const streams = m.tensors.get(if (code == null) "p.weight.q" else "p.weight.streams").?.bytes;
+         const rows = m.tensors.get("p.weight.s_row").?.bytes;
+         const ref = try testing.allocator.alloc(f32, n * k);
+         defer testing.allocator.free(ref);
+-        codes.decodeMatrixRotated(code, stored, rows, n, k, if (code) |c| c.spec().unit32() else 1, ref);
++        codes.decodeMatrixRotated(code, streams, rows, n, k, if (code) |c| c.spec().unit32() else 1, ref);
+         for ([_][2]load.Span{ .{ .{ .lo = 0, .hi = k }, .{ .lo = 0, .hi = n } }, .{ .{ .lo = 128, .hi = 256 }, .{ .lo = 256, .hi = 512 } } }) |c| {
+             const w = try load.cut(&m, &f, "p", .{}, k, n, c[0], c[1]);
+             try testing.expectEqual(halves, w.halves);
+@@ -113,6 +126,20 @@ test "GLM FITQ: a rank's cut of every width holds the stored weights, scales and
+     }
+ }
+ 
++test "GLM FITQ: a tile's words load as the pairs its kernels read" {
++    var in: [48]u32 = undefined;
++    for (&in, 0..) |*w, i| w.* = @intCast(i);
++    var out: [48]u32 = undefined;
++    load.pairWords(68, out[0..16], in[0..16]);
++    try testing.expectEqualSlices(u32, &.{ 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15 }, out[0..16]);
++    load.pairWords(69, out[0..20], in[0..20]);
++    try testing.expectEqualSlices(u32, &.{ 8, 18, 9, 19 }, out[16..20]);
++    load.pairWords(72, out[0..32], in[0..32]);
++    try testing.expectEqualSlices(u32, &.{ 7, 15, 16, 24, 17, 25 }, out[14..20]);
++    load.pairWords(76, &out, &in);
++    try testing.expectEqualSlices(u32, &.{ 7, 15, 16, 32, 17, 33 }, out[14..20]);
++}
++
+ test "GLM FITQ: another code, another rotation, a wrong shape or a cut inside a block is refused before any upload" {
+     var m: Mock = .init(testing.allocator);
+     defer m.deinit();
+@@ -129,38 +156,52 @@ test "GLM FITQ: another code, another rotation, a wrong shape or a cut inside a
+     try testing.expectEqual(@as(usize, 0), m.puts.items.len);
+ }
+ 
+-test "GLM FITQ: a layer's experts upload a rank's columns and rows, one table a projection, and one shared rotation" {
++test "GLM FITQ: a layer's experts upload each one's own columns and rows, one table a projection, and one shared rotation" {
+     var m: Mock = .init(testing.allocator);
+     defer m.deinit();
+     var f: Folder = .{ .signs = try signsOf(&m) };
+     const d = 256;
+     const i = 384;
+-    const part: load.Span = .{ .lo = 128, .hi = 256 };
+-    for (0..2) |e| {
++    const cuts = [_]load.Span{ .{ .lo = 128, .hi = 256 }, .{ .lo = 128, .hi = 384 }, .{ .lo = 0, .hi = 128 } }; // 1, 2 and 1 blocks
++    for (0..3) |e| {
+         var buf: [96]u8 = undefined;
+         try f.add(&m, try std.fmt.bufPrint(&buf, "layers.5.mlp.experts.{d}.gate_up", .{e}), .fq2, d, 2 * i);
+         try f.add(&m, try std.fmt.bufPrint(&buf, "layers.5.mlp.experts.{d}.down", .{e}), .fq2p5, i, d);
+     }
+-    const x = try load.experts(&m, &f, 5, 2, d, i, part);
++    const x = try load.experts(&m, &f, 5, d, i, &cuts);
+     try testing.expect(x.shx and x.uniform_gu == 68 and x.uniform_d == 69 and x.k2_up == x.k2 and x.k2_down != x.k2);
+-    const ptrs = try uploaded(&m, x.dt);
+-    const second = std.mem.readInt(u64, ptrs[8..16], .little);
+-    const bytes = part.len() / 16 * (d / 16) * 80; // its rows of 20-word tiles
+-    try testing.expectEqual(std.mem.readInt(u64, ptrs[0..8], .little) + bytes, second);
+-    const stored = m.tensors.get("layers.5.mlp.experts.1.down.streams").?.bytes;
+-    try testing.expectEqualSlices(u8, stored[part.lo / 16 * (d / 16) * 80 ..][0..bytes], (try uploaded(&m, second))[0..bytes]);
+-    // up's outputs follow gate's in the one record
+-    const both = m.tensors.get("layers.5.mlp.experts.0.gate_up.streams").?.bytes;
+-    const rows = m.tensors.get("layers.5.mlp.experts.0.gate_up.s_row").?.bytes;
+-    const tile = 64;
+-    inline for (.{ x.gt, x.ut }, .{ x.svh_g, x.svh_u }, .{ part.lo, i + part.lo }) |table, scales, at| {
+-        const first = std.mem.readInt(u64, (try uploaded(&m, table))[0..8], .little);
+-        try testing.expectEqualSlices(u8, both[at / 16 * tile ..][0 .. part.len() / 16 * tile], (try uploaded(&m, first))[0 .. part.len() / 16 * tile]);
+-        const scale: f32 = @bitCast(std.mem.readInt(u32, (try uploaded(&m, scales))[0..4], .little));
+-        const stored_scale: f32 = @bitCast(std.mem.readInt(u32, rows[4 * at ..][0..4], .little));
+-        try testing.expectApproxEqRel(stored_scale * codes.Code.fq2.spec().unit32(), @abs(scale), 1e-6);
++    var buf: [96]u8 = undefined;
++    const most = 256; // the widest cut: the scales' and signs' rows
++    for (cuts, 0..) |c, e| {
++        inline for (.{ x.k2, x.k2_down }, .{ 68, 69 }) |table, code| { // the width, and the blocks held
++            const entry = std.mem.readInt(i32, (try uploaded(&m, table))[4 * e ..][0..4], .little);
++            try testing.expectEqual(@as(i32, @intCast(code + 256 * (c.len() / 128))), entry);
++        }
++        const down = m.tensors.get(try std.fmt.bufPrint(&buf, "layers.5.mlp.experts.{d}.down.streams", .{e})).?.bytes;
++        const bytes = c.len() / 16 * (d / 16) * 80; // its rows of 20-word tiles
++        const at = std.mem.readInt(u64, (try uploaded(&m, x.dt))[8 * e ..][0..8], .little);
++        try testing.expectEqualSlices(u8, down[c.lo / 16 * (d / 16) * 80 ..][0..bytes], try stored(&m, 69, (try uploaded(&m, at))[0..bytes]));
++        for (0..c.len()) |k| { // down's input signs, an expert every `most`
++            const s: f16 = @bitCast(std.mem.readInt(u16, (try uploaded(&m, x.suh_d))[2 * (e * most + k) ..][0..2], .little));
++            try testing.expectEqual(@as(f16, if (codes.signBit(f.signs, c.lo + k) == 1) -1 else 1), s);
++        }
++        // up's outputs follow gate's in the one record
++        const both = m.tensors.get(try std.fmt.bufPrint(&buf, "layers.5.mlp.experts.{d}.gate_up.streams", .{e})).?.bytes;
++        const rows = m.tensors.get(try std.fmt.bufPrint(&buf, "layers.5.mlp.experts.{d}.gate_up.s_row", .{e})).?.bytes;
++        const tile = 64;
++        const row = c.len() / 16 * tile;
++        inline for (.{ x.gt, x.ut }, .{ x.svh_g, x.svh_u }, .{ 0, i }) |table, scales, from| {
++            const first = std.mem.readInt(u64, (try uploaded(&m, table))[8 * e ..][0..8], .little);
++            for ([_]usize{ 0, d / 16 - 1 }) |kt| // its rows of tiles are as long as its own cut
++                try testing.expectEqualSlices(u8, both[(kt * (2 * i / 16) + (from + c.lo) / 16) * tile ..][0..row], try stored(&m, 68, (try uploaded(&m, first))[kt * row ..][0..row]));
++            for ([_]usize{ 0, c.len() - 1 }) |k| {
++                const scale: f32 = @bitCast(std.mem.readInt(u32, (try uploaded(&m, scales))[4 * (e * most + k) ..][0..4], .little));
++                const kept: f32 = @bitCast(std.mem.readInt(u32, rows[4 * (from + c.lo + k) ..][0..4], .little));
++                try testing.expectApproxEqRel(kept * codes.Code.fq2.spec().unit32(), @abs(scale), 1e-6);
++            }
++        }
+     }
+     // an expert at another width leaves the layer without a kernel
+     f.records.items[2].code2 = .fq4;
+-    try testing.expectError(error.BadTrellis, load.experts(&m, &f, 5, 2, d, i, part));
++    try testing.expectError(error.BadTrellis, load.experts(&m, &f, 5, d, i, &cuts));
+ }
+diff --git a/zig/src/families/glm/cuda_mul1_test.zig b/zig/src/families/glm/cuda_mul1_test.zig
+index 1a8129a45..79f96cd89 100644
+--- a/zig/src/families/glm/cuda_mul1_test.zig
++++ b/zig/src/families/glm/cuda_mul1_test.zig
+@@ -82,7 +82,9 @@ fn runtime(d: *cuda.Driver) Runtime {
+     r.dense.lin.rot_in = Record.function(d, 1);
+     for (&r.dense.lin.fns) |*f| f.* = Record.function(d, 2);
+     r.dense.lin.rot_group = Record.function(d, 3);
+-    for (&r.dense.lin.group) |*f| f.* = Record.function(d, 4);
++    for (&r.dense.lin.group) |*g| for (g) |*f| {
++        f.* = Record.function(d, 4);
++    };
+     return r;
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_shard.zig b/zig/src/families/glm/cuda_shard.zig
+index 7bd664c6b..2918575fc 100644
+--- a/zig/src/families/glm/cuda_shard.zig
++++ b/zig/src/families/glm/cuda_shard.zig
+@@ -58,6 +58,12 @@ pub const Share = struct {
+         return span(decls(c).moe, c.moe_inter, (s.rank + i) % s.world, s.world);
+     }
+ 
++    /// Expert `e` of layer `i`'s rows where each expert has its own cut (FITQ): the larger parts go round by expert, so
++    /// every rank reads about as much in every layer.
++    pub fn moeExpert(s: Share, c: *const Config, i: usize, e: usize) !Span {
++        return span(decls(c).moe, c.moe_inter, (s.rank + i + e) % s.world, s.world);
++    }
++
+     /// The most routed expert rows a layer gives this rank (its buffers' width).
+     pub fn moeMost(s: Share, c: *const Config) usize {
+         var most = s.moe.len();
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index d228ad9ce..c23ae1e0d 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -375,7 +375,7 @@ const Loader = struct {
+         const c = &L.w.config;
+         const d: usize = c.hidden;
+         const cut = try L.w.share.moeAt(c, i);
+-        const ni = cut.len();
++        const ni = if (c.fitq) L.w.share.moeMost(c) else cut.len(); // FITQ: each expert's own cut, in rows of the widest
+         try @import("cuda_moe_headers.zig").check(
+             try L.get("layers.{d}.mlp.gate.weight", .{i}),
+             try L.get("layers.{d}.mlp.gate.e_score_correction_bias", .{i}),
+-- 
+2.53.0
+

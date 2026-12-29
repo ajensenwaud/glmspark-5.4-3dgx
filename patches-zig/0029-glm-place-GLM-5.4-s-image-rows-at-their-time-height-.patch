@@ -1,0 +1,1043 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 08:55:52 +1100
+Subject: [PATCH] glm: place GLM-5.4's image rows at their time, height and
+ width
+
+The attention and the indexer rope each row at three positions. A stream
+without images runs the kernels it ran before.
+---
+ zig/glm_prompt_host.zig                       |   2 +-
+ zig/kernels/cuda/glm_axes.cuh                 |  28 +++++
+ zig/kernels/cuda/glm_glue_index.cuh           |  41 +++----
+ zig/kernels/cuda/glm_index_rope.cuh           |   5 +
+ zig/kernels/cuda/glm_index_write.cuh          |  30 +++++
+ zig/kernels/cuda/glm_ops.cu                   |   1 +
+ zig/src/families/glm/cuda.zig                 |   2 +
+ zig/src/families/glm/cuda_axes.zig            |  77 +++++++++++++
+ zig/src/families/glm/cuda_dsa_block.zig       |  28 ++++-
+ zig/src/families/glm/cuda_engine_verify.zig   |   2 +-
+ zig/src/families/glm/cuda_follow.zig          |   9 +-
+ zig/src/families/glm/cuda_follow_test.zig     |   6 +-
+ zig/src/families/glm/cuda_forward.zig         |   2 +
+ zig/src/families/glm/cuda_glue.zig            |   1 +
+ zig/src/families/glm/cuda_images.zig          | 106 +++++++++++++-----
+ .../glm/cuda_images_interleave_test.zig       |  14 +--
+ zig/src/families/glm/cuda_index_share.zig     |   1 +
+ zig/src/families/glm/cuda_link.zig            |   4 +-
+ zig/src/families/glm/cuda_mtp_shared.zig      |   1 +
+ .../glm/cuda_prefill_production_test.zig      |   2 +-
+ zig/src/families/glm/cuda_prompt_pieces.zig   |   2 +-
+ zig/src/families/glm/cuda_prompts.zig         |   2 +-
+ zig/src/families/glm/cuda_sparse.zig          |   8 +-
+ zig/tests/cuda/glm_loop_tests.zig             |  78 ++++++++++++-
+ zig/tests/cuda/main.zig                       |   1 +
+ 25 files changed, 365 insertions(+), 88 deletions(-)
+ create mode 100644 zig/kernels/cuda/glm_axes.cuh
+ create mode 100644 zig/kernels/cuda/glm_index_write.cuh
+ create mode 100644 zig/src/families/glm/cuda_axes.zig
+
+diff --git a/zig/glm_prompt_host.zig b/zig/glm_prompt_host.zig
+index d829a8251..87f67c60e 100644
+--- a/zig/glm_prompt_host.zig
++++ b/zig/glm_prompt_host.zig
+@@ -14,7 +14,7 @@ const fw = struct {
+             s.mtp_len = n;
+         }
+     };
+-    pub const Seg = struct { st: *State, row0: usize, rows: usize };
++    pub const Seg = struct { st: *State, row0: usize, rows: usize, image_slot: u32 = 0 };
+     pub const Buffers = struct { fnormed: u64, logits: u64 };
+     pub const Rank = struct { w: *u8, st: *State, b: *Buffers, segs: []const Seg = &.{} };
+     pub var observed_ring = false;
+diff --git a/zig/kernels/cuda/glm_axes.cuh b/zig/kernels/cuda/glm_axes.cuh
+new file mode 100644
+index 000000000..b80e04d4a
+--- /dev/null
++++ b/zig/kernels/cuda/glm_axes.cuh
+@@ -0,0 +1,28 @@
++// GLM-5.4's rope on rows that sit at a time, a height and a width: pair i turns at pos + r + axes[r][axis i].
++#pragma once
++
++#include "glm_index_rope.cuh"
++#include "glm_pdl.cuh"
++
++// tf_mla_rope at each row's own axes, block (row, head) of 32, in place ok; `fused`: the indexer's fma pairs.
++extern "C" __global__ void __launch_bounds__(32)
++    tf_glm_rope_axes(const __nv_bfloat16* x, int64_t xs, int64_t xh, __nv_bfloat16* out, int64_t os, int64_t oh,
++                     const int* pos, const float* inv, const int* axes, int fused) {
++  glm_pdl::enter();
++  const int64_t r = blockIdx.x, h = blockIdx.y;
++  const int i = threadIdx.x;
++  const __nv_bfloat16* src = x + r * xs + h * xh + 2 * i;
++  float x0 = __bfloat162float(src[0]), x1 = __bfloat162float(src[1]);
++  float s, c;
++  glm_rope::turn((int64_t)pos[0] + r + axes[r * 3 + glm_rope::axis(i)], inv, i, &s, &c);
++  if (fused) {
++    glm_rope::apply(x0, x1, s, c);
++  } else {
++    const float y0 = __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s)), y1 = __fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s));
++    x0 = y0;
++    x1 = y1;
++  }
++  __nv_bfloat16* dst = out + r * os + h * oh + 2 * i;
++  dst[0] = __float2bfloat16_rn(x0);
++  dst[1] = __float2bfloat16_rn(x1);
++}
+diff --git a/zig/kernels/cuda/glm_glue_index.cuh b/zig/kernels/cuda/glm_glue_index.cuh
+index 010575f37..13ff68c33 100644
+--- a/zig/kernels/cuda/glm_glue_index.cuh
++++ b/zig/kernels/cuda/glm_glue_index.cuh
+@@ -15,34 +15,19 @@ extern "C" __global__ void __launch_bounds__(32)
+     tf_glm_index_write(const __nv_bfloat16* kr, int64_t k_stride, const float* gr, const __nv_bfloat16* lnw,
+                        const __nv_bfloat16* lnb, __nv_bfloat16* ik, __nv_bfloat16* ig, const int* pos, float eps,
+                        int rope, const float* inv) {
+-  glm_pdl::enter();
+-  constexpr int D = 128;
+-  const int64_t r = blockIdx.x, at = (int64_t)pos[0] + r;
+-  const int d0 = threadIdx.x * 4;
+-  float x[4];
+-  for (int j = 0; j < 4; ++j) x[j] = bf(kr[r * k_stride + d0 + j]);
+-  float s = x[0] + x[1];
+-  s = x[2] + s;
+-  s = x[3] + s;
+-  s = tf_common::warp_sum(s);
+-  const float mean = div_full(s, (float)D);
+-  float xc[4];
+-  for (int j = 0; j < 4; ++j) xc[j] = __fsub_rn(x[j], mean);  // sub.rn in Triton: never contracted
+-  float v = fmul(xc[1], xc[1]);
+-  v = __fmaf_rn(xc[0], xc[0], v);
+-  v = __fmaf_rn(xc[2], xc[2], v);
+-  v = __fmaf_rn(xc[3], xc[3], v);
+-  v = tf_common::warp_sum(v);
+-  const float sd = sqrt_approx(fadd(eps, div_full(v, (float)D)));
+-  float y[4];
+-  for (int j = 0; j < 4; ++j) y[j] = __fmaf_rn(div_full(xc[j], sd), bf(lnw[d0 + j]), bf(lnb[d0 + j]));
+-  if (d0 < rope)  // rope % 4 == 0: both of this lane's pairs
+-    for (int j = 0; j < 4; j += 2) glm_rope::pair(y[j], y[j + 1], at, inv, (d0 + j) / 2);
+-  for (int j = 0; j < 4; ++j) {
+-    const int d = d0 + j;
+-    ik[at * D + d] = __float2bfloat16_rn(y[j]);
+-    ig[at * D + d] = __float2bfloat16_rn(gr[r * D + d]);
+-  }
++#define INDEX_AT(i) at
++#include "glm_index_write.cuh"
++#undef INDEX_AT
++}
++
++// tf_glm_index_write with each pair at the row's own time, height or width (GLM-5.4's image rows).
++extern "C" __global__ void __launch_bounds__(32)
++    tf_glm_index_write_axes(const __nv_bfloat16* kr, int64_t k_stride, const float* gr, const __nv_bfloat16* lnw,
++                       const __nv_bfloat16* lnb, __nv_bfloat16* ik, __nv_bfloat16* ig, const int* pos, float eps,
++                       int rope, const float* inv, const int* axes) {
++#define INDEX_AT(i) at + axes[r * 3 + glm_rope::axis(i)]
++#include "glm_index_write.cuh"
++#undef INDEX_AT
+ }
+ 
+ // sparse._pool_keys, a warp a pool: softmax of its 4 gate rows (+ ape) times keys, in order; `pool` 1: keys as written.
+diff --git a/zig/kernels/cuda/glm_index_rope.cuh b/zig/kernels/cuda/glm_index_rope.cuh
+index b05d782b5..820f6f195 100644
+--- a/zig/kernels/cuda/glm_index_rope.cuh
++++ b/zig/kernels/cuda/glm_index_rope.cuh
+@@ -13,6 +13,11 @@ static __device__ __noinline__ void turn(int64_t pos, const float* inv, int i, f
+   sincosf(__fmul_rn((float)pos, inv[i]), s, c);
+ }
+ 
++// The axis (time, height, width) of GLM-5.4's pair i: 0, 1, 2 in turn, each until its section of [8, 12, 12] is spent.
++__device__ __forceinline__ int axis(int i) {
++  return i < 24 ? i % 3 : (0xa965 >> (2 * (i - 24))) & 3;  // pairs 24 to 31: 1 1 2 1 1 2 2 2
++}
++
+ // A pair turned by (s, c): (x0 c - x1 s, x1 c + x0 s).
+ __device__ __forceinline__ void apply(float& x0, float& x1, float s, float c) {
+   const float y0 = __fmaf_rn(x0, c, -__fmul_rn(x1, s)), y1 = __fmaf_rn(x1, c, __fmul_rn(x0, s));
+diff --git a/zig/kernels/cuda/glm_index_write.cuh b/zig/kernels/cuda/glm_index_write.cuh
+new file mode 100644
+index 000000000..187a748a7
+--- /dev/null
++++ b/zig/kernels/cuda/glm_index_write.cuh
+@@ -0,0 +1,30 @@
++// The body of tf_glm_index_write and tf_glm_index_write_axes, included in each: a shared function changes the first's
++// machine code. INDEX_AT(i): the position pair i of the row turns at.
++  glm_pdl::enter();
++  constexpr int D = 128;
++  const int64_t r = blockIdx.x, at = (int64_t)pos[0] + r;
++  const int d0 = threadIdx.x * 4;
++  float x[4];
++  for (int j = 0; j < 4; ++j) x[j] = bf(kr[r * k_stride + d0 + j]);
++  float s = x[0] + x[1];
++  s = x[2] + s;
++  s = x[3] + s;
++  s = tf_common::warp_sum(s);
++  const float mean = div_full(s, (float)D);
++  float xc[4];
++  for (int j = 0; j < 4; ++j) xc[j] = __fsub_rn(x[j], mean);  // sub.rn in Triton: never contracted
++  float v = fmul(xc[1], xc[1]);
++  v = __fmaf_rn(xc[0], xc[0], v);
++  v = __fmaf_rn(xc[2], xc[2], v);
++  v = __fmaf_rn(xc[3], xc[3], v);
++  v = tf_common::warp_sum(v);
++  const float sd = sqrt_approx(fadd(eps, div_full(v, (float)D)));
++  float y[4];
++  for (int j = 0; j < 4; ++j) y[j] = __fmaf_rn(div_full(xc[j], sd), bf(lnw[d0 + j]), bf(lnb[d0 + j]));
++  if (d0 < rope)  // rope % 4 == 0: both of this lane's pairs
++    for (int j = 0; j < 4; j += 2) glm_rope::pair(y[j], y[j + 1], INDEX_AT((d0 + j) / 2), inv, (d0 + j) / 2);
++  for (int j = 0; j < 4; ++j) {
++    const int d = d0 + j;
++    ik[at * D + d] = __float2bfloat16_rn(y[j]);
++    ig[at * D + d] = __float2bfloat16_rn(gr[r * D + d]);
++  }
+diff --git a/zig/kernels/cuda/glm_ops.cu b/zig/kernels/cuda/glm_ops.cu
+index b7c18d630..086eee68f 100644
+--- a/zig/kernels/cuda/glm_ops.cu
++++ b/zig/kernels/cuda/glm_ops.cu
+@@ -2,6 +2,7 @@
+ 
+ #include <cuda_bf16.h>
+ #include <stdint.h>
++#include "glm_axes.cuh"
+ #include "glm_loop.cuh"
+ #include "glm_pdl.cuh"
+ 
+diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
+index 0fbe44bd4..82e04b1d9 100644
+--- a/zig/src/families/glm/cuda.zig
++++ b/zig/src/families/glm/cuda.zig
+@@ -53,6 +53,7 @@ pub const start = @import("cuda_start.zig");
+ pub const share = @import("cuda_share.zig");
+ pub const open_owner = @import("cuda_open_owner.zig");
+ pub const images = @import("cuda_images.zig");
++pub const axes = @import("cuda_axes.zig");
+ pub const follow = @import("cuda_follow.zig");
+ pub const rank_meet = @import("cuda_rank_meet.zig");
+ pub const lanes = @import("cuda_lanes.zig");
+@@ -82,6 +83,7 @@ test {
+     _ = config_loop;
+     _ = loop;
+     _ = loop_plan;
++    _ = axes;
+     _ = loop_mla;
+     _ = loop_kernels;
+     _ = @import("cuda_kv8_test.zig");
+diff --git a/zig/src/families/glm/cuda_axes.zig b/zig/src/families/glm/cuda_axes.zig
+new file mode 100644
+index 000000000..c8bc83f7e
+--- /dev/null
++++ b/zig/src/families/glm/cuda_axes.zig
+@@ -0,0 +1,77 @@
++//! GLM-5.4's three-axis positions: how far each row of a pass sits from its row number in time, height and width.
++const std = @import("std");
++const cuda = @import("cuda");
++const cuda_pdl = @import("cuda_pdl.zig");
++const fw = @import("cuda_forward.zig");
++const Span = @import("cuda_images.zig").Span;
++const RopeRows = cuda.mla.RopeRows;
++
++/// A pass's shifts on the device, i32 [rows][3], and the module of the kernel that ropes at them.
++pub const Axes = struct {
++    at: u64,
++    ops: cuda.Module,
++
++    /// The shifts from row `r0` on.
++    pub fn from(x: Axes, r0: usize) Axes {
++        return .{ .at = x.at + r0 * 3 * 4, .ops = x.ops };
++    }
++
++    /// latent.rope at pos + r + the row's shift on each pair's axis; `fused`: the indexer's fma pairs, else the MLA's.
++    pub fn rope(x: Axes, stream: cuda.Stream, v: RopeRows, rows: usize, heads: usize, pos: u64, inv: u64, fused: bool) !void {
++        if (inv == 0) return error.NoRopeFreqs;
++        var a: cuda.Args = .{};
++        inline for (.{ v.x, @as(i64, @intCast(v.x_row)), @as(i64, @intCast(v.x_head)), v.out, @as(i64, @intCast(v.o_row)), @as(i64, @intCast(v.o_head)), pos, inv, x.at, @as(c_int, @intFromBool(fused)) }) |y| a.add(y);
++        try cuda_pdl.launch(try x.ops.function("tf_glm_rope_axes"), .{ .grid = .{ .x = @intCast(rows), .y = @intCast(heads) }, .block = .{ .x = 32 } }, stream, &a);
++    }
++};
++
++/// Rows [lo, lo + out.len)'s shifts: an image's rows share its first row's time and count its merged rows and columns
++/// from there; what follows continues past its longer side (transformers' get_rope_index). `spans` in prompt order.
++pub fn shifts(out: [][3]i32, spans: []const Span, lo: usize) void {
++    var base: i64 = 0; // position minus row, past the spans so far
++    var row: usize = lo;
++    const end = lo + out.len;
++    for (spans) |s| {
++        while (row < @min(end, s.at)) : (row += 1) out[row - lo] = @splat(@intCast(base));
++        while (row < end and row < s.at + s.n) : (row += 1) {
++            const k = row - s.at;
++            const first = base - @as(i64, @intCast(k));
++            out[row - lo] = .{ @intCast(first), @intCast(first + @as(i64, @intCast(k / s.w))), @intCast(first + @as(i64, @intCast(k % s.w))) };
++        }
++        base += @as(i64, @max(s.w, s.n / s.w)) - s.n;
++    }
++    while (row < end) : (row += 1) out[row - lo] = @splat(@intCast(base));
++}
++
++/// The pass's shifts into every rank's scratch before its layers, `mtp`: at the MTP layer's rows; none for text alone.
++pub fn place(f: *const fw.Forward, rows: usize, mtp: bool) !void {
++    for (f.ranks) |r| r.b.dsa.axes = null;
++    const im = f.images orelse return;
++    const v = im.v;
++    const x = if (v.axes) |*x| x else return;
++    if (rows > x.host.len) return error.BadWindow;
++    const host = x.host[0..rows];
++    const r = f.ranks[0];
++    var any = false;
++    for (r.segs) |g| {
++        if (v.shifted(g.image_slot, host[g.row0..][0..g.rows], if (mtp) g.st.mtp_len else g.st.pos)) any = true;
++    }
++    if (r.segs.len == 0) any = v.shifted(im.slot, host, if (mtp) r.st.mtp_len else r.st.pos);
++    if (!any) return;
++    try x.buf.uploadAsync(0, std.mem.sliceAsBytes(host), f.stream.handle); // after the pass before it, on one stream
++    for (f.ranks) |q| q.b.dsa.axes = .{ .at = x.buf.ptr, .ops = f.m.ops() };
++}
++
++test "GLM-5.4 config: an image's rows sit on its grid, and text goes on past its longer side" {
++    // two words, a 2 x 3 image, a word, a 4 x 1 image, two words: transformers' get_rope_index, less the row number
++    const spans = [_]Span{ .{ .at = 2, .n = 6, .row = 0, .w = 3 }, .{ .at = 9, .n = 4, .row = 6, .w = 1 } };
++    const want = [_][3]i32{
++        .{ 0, 0, 0 },    .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 2, 2, 3 }, .{ 2, 2, 4 }, .{ 2, 3, 2 }, .{ 2, 3, 3 }, .{ 2, 3, 4 },
++        .{ 5, 5, 5 },    .{ 6, 6, 6 }, .{ 6, 7, 6 }, .{ 6, 8, 6 }, .{ 6, 9, 6 }, .{ 10, 10, 10 }, .{ 11, 11, 11 },
++    };
++    for (0..want.len) |lo| for (lo + 1..want.len + 1) |hi| { // any chunk of the prompt, a cut inside an image too
++        var got: [want.len][3]i32 = undefined;
++        shifts(got[0 .. hi - lo], &spans, lo);
++        for (got[0 .. hi - lo], want[lo..hi], lo..) |g, w, row| for (g, w) |a, b| try std.testing.expectEqual(b, a + @as(i32, @intCast(row)));
++    };
++}
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index b38593c37..8864e1cd7 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -11,6 +11,7 @@ const sparse = @import("cuda_sparse.zig");
+ const prof = @import("cuda_prof.zig");
+ const kv_host = @import("cuda_kv_host.zig");
+ const shard = @import("cuda_shard.zig");
++const Axes = @import("cuda_axes.zig").Axes;
+ 
+ /// A prompt chunk's rows one dense latent attention call takes (geometry.MLA_PROMPT_ATT_ROWS).
+ pub const prompt_att_rows = 512;
+@@ -106,6 +107,7 @@ pub const Scratch = struct {
+     counts: u64, // i32 [rows]
+     mm_part: u64, // fp32 split-K partials
+     at: u64, // an i32: a prompt block's first position (pos + its first row)
++    axes: ?Axes = null, // GLM-5.4: the rows' shifts where a stream holds an image
+ };
+ 
+ /// One projection's column exchange, on the same stream as its matmul.
+@@ -286,6 +288,7 @@ pub fn from(l: Layer, s: Scratch, r0: usize) Scratch {
+     v.qa += r0 * l.heads * l.row() * 2;
+     v.ol += r0 * l.heads * l.lw * 2;
+     v.qi += r0 * ix.heads * ix.d * 2;
++    if (v.axes) |x| v.axes = x.from(r0);
+     if (ix.apart) { // each sequence's token lists at its own rows: a shared layer reads them after every one has picked
+         v.tokens += r0 * ix.geom.width() * 4;
+         v.counts += r0 * 4;
+@@ -315,7 +318,7 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch,
+     }
+     if (sparseRows(l, host_pos, rows)) {
+         // a shared layer's rows attend the lists its indexed layer chose for these rows (left in v.tokens, v.counts)
+-        if (ix.own) try sparse.selectTokensProfile(set, k.ops, stream, v.qi, v.ikr + ix.d * 2, kw_rows, c.pk, tk, t, pos, host_pos, rows, ix.heads, ix.d, ix.geom, c.pk_rows - 2, v.select, v.tokens, v.counts, k.split, k.prof);
++        if (ix.own) try sparse.selectTokensProfile(set, k.ops, stream, v.qi, v.ikr + ix.d * 2, kw_rows, c.pk, tk, t, pos, host_pos, rows, ix.heads, ix.d, try indexQueries(stream, ix, v, rows, pos), c.pk_rows - 2, v.select, v.tokens, v.counts, k.split, k.prof);
+         const stamp = prof.span(k.prof, stream, .mla);
+         defer stamp.end();
+         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: gather the picks into device slots, attend there
+@@ -337,7 +340,7 @@ pub fn blockLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scr
+     try writeLatent(k.set, stream, l, c, s, t, pos, rows); // all rows, at pos, before any of them attends
+     stamp.end();
+     stamp = prof.span(k.prof, stream, .index_update);
+-    try sparse.indexUpdate(k.set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows, ix.geom);
++    try sparse.indexUpdateAxes(k.set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows, ix.geom, if (s.axes) |sh| sh.at else 0);
+     stamp.end();
+     try attendLastRow(k, stream, l, c, s, rows, pos, host_pos, nch, t, tk);
+     const pstamp = prof.span(k.prof, stream, .projections);
+@@ -356,6 +359,7 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
+     v.qa += r0 * l.heads * l.row() * 2;
+     v.ol += r0 * l.heads * l.lw * 2;
+     v.qi += r0 * ix.heads * ix.d * 2;
++    if (v.axes) |x| v.axes = x.from(r0);
+     var at = pos; // the last row's own position on the device: pos + r0, so its causal limit is unchanged
+     if (r0 > 0) {
+         var a: cuda.Args = .{};
+@@ -374,7 +378,7 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
+     }
+     if (sparseRows(l, host_pos, rows)) {
+         // one row at host_pos + r0: the same pool bucket, score columns and token list its block computed for it
+-        try sparse.selectTokensProfile(k.set, k.ops, stream, v.qi, s.ikr + r0 * (ix.d + ix.heads) * 2 + ix.d * 2, ix.d + ix.heads, c.pk, tk, t, at, host_pos + r0, 1, ix.heads, ix.d, ix.geom, c.pk_rows - 2, v.select, v.tokens, v.counts, null, k.prof);
++        try sparse.selectTokensProfile(k.set, k.ops, stream, v.qi, s.ikr + r0 * (ix.d + ix.heads) * 2 + ix.d * 2, ix.d + ix.heads, c.pk, tk, t, at, host_pos + r0, 1, ix.heads, ix.d, try indexQueries(stream, ix, v, 1, at), c.pk_rows - 2, v.select, v.tokens, v.counts, null, k.prof);
+         var stamp = prof.span(k.prof, stream, .mla);
+         defer stamp.end();
+         try latent.sparseAttentionFormat(k.set, stream, v.qa, c.lc, c.ls, t, v.tokens, v.counts, ix.geom.width(), v.partials, v.ol, 1, l.heads, l.row(), scale);
+@@ -420,7 +424,7 @@ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r
+     stamp.end();
+     if (!ix.own) return; // a shared layer keeps no index keys
+     stamp = prof.span(k.prof, stream, .index_update);
+-    try sparse.indexUpdate(set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows, ix.geom);
++    try sparse.indexUpdateAxes(set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows, ix.geom, if (s.axes) |sh| sh.at else 0);
+     stamp.end();
+ }
+ 
+@@ -428,7 +432,7 @@ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r
+ pub fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, t: latent.Table, pos: u64, rows: usize) !void {
+     if (l.rope != 0) {
+         const kpe: latent.RopeRows = .{ .x = s.dp + (l.q_lora + l.lw) * 2, .x_row = l.q_lora + l.row(), .x_head = 0, .out = s.lat + l.lw * 2, .o_row = l.row(), .o_head = 0 };
+-        try latent.rope(set, stream, kpe, rows, 1, pos, l.rope_inv);
++        if (s.axes) |x| try x.rope(stream, kpe, rows, 1, pos, l.rope_inv, false) else try latent.rope(set, stream, kpe, rows, 1, pos, l.rope_inv);
+     }
+     try latent.latentWriteFormat(set, stream, s.lat, l.row(), c.lc, c.ls, t, pos, rows, l.row());
+ }
+@@ -437,9 +441,22 @@ pub fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: S
+ pub fn ropeQueries(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, pos: u64) !void {
+     if (l.rope == 0) return;
+     const q: latent.RopeRows = .{ .x = s.q + l.qk * 2, .x_row = l.heads * l.qHead(), .x_head = l.qHead(), .out = s.qa + l.lw * 2, .o_row = l.heads * l.row(), .o_head = l.row() };
++    if (s.axes) |x| return x.rope(stream, q, rows, l.heads, pos, l.rope_inv, false);
+     try latent.rope(set, stream, q, rows, l.heads, pos, l.rope_inv);
+ }
+ 
++/// The geometry the index scores take: image rows' queries are roped here, at their axes, and the scores rope none.
++fn indexQueries(stream: cuda.Stream, ix: Index, s: Scratch, rows: usize, pos: u64) !sparse.Geometry {
++    var g = ix.geom;
++    const x = s.axes orelse return g;
++    if (g.rope != 64) return error.IndexShape;
++    const q: latent.RopeRows = .{ .x = s.qi, .x_row = ix.heads * ix.d, .x_head = ix.d, .out = s.qi, .o_row = ix.heads * ix.d, .o_head = ix.d };
++    try x.rope(stream, q, rows, ix.heads, pos, g.inv, true);
++    g.rope = 0;
++    g.inv = 0;
++    return g;
++}
++
+ /// Latent/index cache writes only: query projections and attention are unread on this path.
+ pub fn commit(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, stride: usize, rows: usize, pos: u64, host_pos: usize) !void {
+     try prepareMode(k.set, stream, l, s, x, stride, rows, sparseRows(l, host_pos, rows), k.prof, true, k.columns);
+@@ -461,6 +478,7 @@ pub fn writeKeysAt(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scra
+     v.lat += r0 * l.row() * 2;
+     v.ikr += r0 * (l.index.d + l.index.heads) * 2;
+     v.igr += r0 * l.index.d * 4;
++    if (v.axes) |x| v.axes = x.from(r0);
+     try writeKeys(k, stream, l, c, v, rows, pos);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_engine_verify.zig b/zig/src/families/glm/cuda_engine_verify.zig
+index 4c1641c40..4b34f2380 100644
+--- a/zig/src/families/glm/cuda_engine_verify.zig
++++ b/zig/src/families/glm/cuda_engine_verify.zig
+@@ -26,7 +26,7 @@ pub fn verifyShared(e: *Engine, parts: []const Part) !void {
+         for (parts[0..i]) |q| if (q.slot == p.slot) return error.SlotTwice;
+         try e.bind(p.slot);
+         if (e.cur.st.pos == 0) @import("cuda_snapshots.zig").copyOut(e, p.slot, null);
+-        own[i] = .{ .st = &e.cur.st, .row0 = 0, .rows = p.ids.len };
++        own[i] = .{ .st = &e.cur.st, .row0 = 0, .rows = p.ids.len, .image_slot = p.slot };
+         pages[i] = e.cur.st.pages;
+         if (!e.structured) {
+             if (e.cur.sampling) |r| rules[i] = sampler.rule(r);
+diff --git a/zig/src/families/glm/cuda_follow.zig b/zig/src/families/glm/cuda_follow.zig
+index 6d41b58de..0c1186526 100644
+--- a/zig/src/families/glm/cuda_follow.zig
++++ b/zig/src/families/glm/cuda_follow.zig
+@@ -7,7 +7,6 @@ const fw = @import("cuda_forward.zig");
+ const prompt_solo = @import("cuda_prompt_solo.zig");
+ const prompt_cuts = @import("cuda_prompt_cuts.zig");
+ const images_mod = @import("cuda_images.zig");
+-const vcfg = @import("vision_config.zig");
+ const sampler = @import("cuda_sampler.zig");
+ const prompt_wire = @import("cuda_prompt_wire.zig");
+ const dflash = @import("dflash.zig");
+@@ -252,7 +251,7 @@ pub const Leader = struct {
+         const words = try spanWords(v.gpa, v.spans.items, x.link.ids.len);
+         defer v.gpa.free(words);
+         try x.send(.{ .kind = @backingInt(Kind.image) }, words);
+-        try x.link.rows(v.rows.ptr, v.rowCount() * vcfg.out_hidden * 2);
++        try x.link.rows(v.rows.ptr, v.rowCount() * v.width * 2);
+     }
+ 
+     /// `cancel` (rank 0's), asked before each chunk, decides for every rank; `from` every rank holds; `marks` rank 0's.
+@@ -512,7 +511,7 @@ pub fn follow(e: *Engine, link: *Link) !void {
+             .image => {
+                 const v = e.images orelse return error.NoVision; // the ranks agreed on --vision (cuda_ranks)
+                 try v.take(h.slot, step.ids);
+-                try link.rows(v.rows.ptr, v.rowCount() * vcfg.out_hidden * 2);
++                try link.rows(v.rows.ptr, v.rowCount() * v.width * 2);
+             },
+             .snapshots => {
+                 e.share_pages = h.flags & 1 != 0; // TF_KV_SHARE on rank 0: a kept state leaves the shared store's pages out
+@@ -539,10 +538,10 @@ test "a step's header is 64 bytes and keeps its fields" {
+ 
+ // The production image-step serializer, isolated so the host can test the offered video limits.
+ pub fn spanWords(a: std.mem.Allocator, spans: []const images_mod.Span, max_words: usize) ![]u32 {
+-    const n = std.math.mul(usize, spans.len, 3) catch return error.TooManyIds;
++    const n = std.math.mul(usize, spans.len, 4) catch return error.TooManyIds;
+     if (n > max_words) return error.TooManyIds;
+     const words = try a.alloc(u32, n);
+-    for (spans, 0..) |sp, i| words[3 * i ..][0..3].* = .{ sp.at, sp.n, sp.row };
++    for (spans, 0..) |sp, i| words[4 * i ..][0..4].* = .{ sp.at, sp.n, sp.row, sp.w };
+     return words;
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_follow_test.zig b/zig/src/families/glm/cuda_follow_test.zig
+index 70c3f5db9..af25c23e6 100644
+--- a/zig/src/families/glm/cuda_follow_test.zig
++++ b/zig/src/families/glm/cuda_follow_test.zig
+@@ -13,8 +13,8 @@ const indexSplit = follow.indexSplit;
+ test "128 video pairs cross the span serializer and a follower's receiver; one word short is refused" {
+     const a = std.testing.allocator;
+     var spans: [128]images_mod.Span = undefined;
+-    for (&spans, 0..) |*sp, i| sp.* = .{ .at = @intCast(i * 2), .n = 1, .row = @intCast(i) };
+-    const words = try spanWords(a, &spans, 3 * spans.len);
++    for (&spans, 0..) |*sp, i| sp.* = .{ .at = @intCast(i * 2), .n = 1, .row = @intCast(i), .w = 1 };
++    const words = try spanWords(a, &spans, 4 * spans.len);
+     defer a.free(words);
+     var v: images_mod.Images = undefined;
+     v.gpa = a;
+@@ -27,7 +27,7 @@ test "128 video pairs cross the span serializer and a follower's receiver; one w
+     try std.testing.expectEqualSlices(images_mod.Span, &spans, v.spans.items);
+     try std.testing.expectEqual(@as(u32, 9), v.slot);
+     try std.testing.expectEqual(@as(usize, 128), v.rowCount());
+-    try std.testing.expectError(error.TooManyIds, spanWords(a, &spans, 3 * spans.len - 1));
++    try std.testing.expectError(error.TooManyIds, spanWords(a, &spans, 4 * spans.len - 1));
+ }
+ 
+ test "a link whose host allocation fails frees its device buffer" {
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index b8e081cfd..9fa36bfee 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -444,6 +444,7 @@ pub const Forward = struct {
+         const embed_stamp = prof_mod.span(f.prof, f.stream, .embed);
+         for (f.ranks) |r| try glue.embedB16(f.set(), f.stream, r.b.ids, r.w.embed, r.b.x, R, c.hidden, c.hc);
+         if (f.images) |im| for (f.ranks) |r| try im.v.splice(f.stream, im.slot, r.st.pos, r.st.pos + R, r.b.x, c.hc);
++        if (c.loop.body > 0) try @import("cuda_axes.zig").place(f, R, false);
+         embed_stamp.end();
+         if (f.prof) |p| p.mark(f.stream, .embed);
+         var cut: [max_pieces][2]usize = undefined;
+@@ -546,6 +547,7 @@ pub const Forward = struct {
+         const last_row = propose and f.ranks[0].b.prefill and n > 1;
+         const tail = if (last_row) (n - 1) * D * 2 else 0; // b.mx's last row, or its front
+         const rows: usize = if (last_row) 1 else n; // the pass past the caches works on that row alone
++        if (c.loop.body > 0) try @import("cuda_axes.zig").place(f, n, true);
+         for (f.ranks, 0..) |r, i| {
+             const h = hidden[if (hidden.len == 1) 0 else i]; // one row set for every in-process share: the same bits
+             if (r.w.mtp == null) return error.NoMtpHead;
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 8d71e384c..b5a7076aa 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -100,6 +100,7 @@ pub const Kernels = struct {
+     lat_write_fp8: cuda.Function,
+     lat_write_fp8_paged: cuda.Function,
+     index_write: cuda.Function,
++    index_write_axes: cuda.Function, // GLM-5.4's image rows
+     pool_keys: cuda.Function,
+     select_rows: cuda.Function,
+     select_rows_wide: cuda.Function,
+diff --git a/zig/src/families/glm/cuda_images.zig b/zig/src/families/glm/cuda_images.zig
+index eeb935ca4..20d6c62f6 100644
+--- a/zig/src/families/glm/cuda_images.zig
++++ b/zig/src/families/glm/cuda_images.zig
+@@ -12,8 +12,19 @@ const video_mod = @import("video_core.zig").For(@import("core").picture);
+ /// What a request may hold: image tokens in all (the rows buffer), and images.
+ pub const Limits = struct { image_tokens: u32, max_images: u32, video_tokens: u32 = 0, max_videos: u32 = 0, max_frames: u32 = 0 };
+ 
+-/// Prompt rows [at, at + n) take image rows [row, row + n).
+-pub const Span = struct { at: u32, n: u32, row: u32 };
++/// Prompt rows [at, at + n) take image rows [row, row + n), `w` a line; `held`: none, a kept state has them.
++pub const Span = struct {
++    at: u32,
++    n: u32,
++    row: u32,
++    w: u32,
++
++    pub const held = std.math.maxInt(u32);
++
++    fn before(_: void, a: Span, b: Span) bool {
++        return a.at < b.at;
++    }
++};
+ 
+ const Saved = struct {
+     rows: cuda.DeviceBuffer,
+@@ -32,7 +43,9 @@ pub const Images = struct {
+     run: vision.Run,
+     tower: ?vision.Tower = null, // rank 0's; the other ranks receive the rows
+     cfg: ?vcfg.Config = null,
+-    rows: cuda.DeviceBuffer, // bf16 [limits.image_tokens][out_hidden]
++    rows: cuda.DeviceBuffer, // bf16 [limits.image_tokens][width]
++    width: u32 = vcfg.out_hidden, // the language model's
++    axes: ?struct { buf: cuda.DeviceBuffer, host: [][3]i32 } = null, // GLM-5.4: a pass's shifts (cuda_axes.zig)
+     map: cuda.DeviceBuffer, // i32 [max_rows]: a splice's feature row per prompt row
+     host_map: []i32,
+     limits: Limits,
+@@ -64,21 +77,35 @@ pub const Images = struct {
+         errdefer gpa.destroy(v);
+         var module = try cuda.Module.load(d, cuda.kernels.glm_vision);
+         errdefer module.unload();
+-        v.* = .{ .gpa = gpa, .io = io, .d = d, .module = module, .run = .{ .stream = stream, .f = try vision.Funcs.load(module) }, .cfg = cfg, .rows = undefined, .map = undefined, .host_map = undefined, .limits = limits };
++        v.* = .{ .gpa = gpa, .io = io, .d = d, .module = module, .run = .{ .stream = stream, .f = try vision.Funcs.load(module) }, .cfg = cfg, .width = cfg.out, .rows = undefined, .map = undefined, .host_map = undefined, .limits = limits };
+         v.video_ids = cfg.video;
+-        v.rows = try cuda.DeviceBuffer.alloc(d, @as(usize, try v.rowLimit()) * vcfg.out_hidden * 2);
++        v.rows = try cuda.DeviceBuffer.alloc(d, @as(usize, try v.rowLimit()) * v.width * 2);
+         errdefer v.rows.free();
+         v.map = try cuda.DeviceBuffer.alloc(d, max_rows * 4);
+         errdefer v.map.free();
+         v.host_map = try gpa.alloc(i32, max_rows);
+         errdefer gpa.free(v.host_map);
+-        if (tower) v.tower = try vision.Tower.load(gpa, io, d, dir, ql);
++        if (cfg.axes) {
++            var buf = try cuda.DeviceBuffer.alloc(d, max_rows * 3 * 4);
++            errdefer buf.free();
++            v.axes = .{ .buf = buf, .host = try gpa.alloc([3]i32, max_rows) };
++        }
++        errdefer v.freeAxes();
++        if (tower) v.tower = try vision.Tower.load(gpa, io, d, dir, ql, &cfg);
+         v.marks = .{ .image = cfg.image_token, .open = cfg.image_start, .close = cfg.image_end };
+         v.mark_ids = .{ cfg.image_start, cfg.image_token, cfg.image_end };
+-        if (tower and v.video_ids != null) noteVideo(a, io, limits.video_tokens);
++        if (tower and v.video_ids != null) noteVideo(a, io, limits.video_tokens, cfg.out);
+         return v;
+     }
+ 
++    fn freeAxes(v: *Images) void {
++        if (v.axes) |*x| {
++            x.buf.free();
++            v.gpa.free(x.host);
++        }
++        v.axes = null;
++    }
++
+     // A mixed request holds both budgets; validate the addition before allocating or receiving rows.
+     pub fn rowLimit(v: *const Images) !u32 {
+         return std.math.add(u32, v.limits.image_tokens, if (v.video_ids != null) v.limits.video_tokens else 0) catch error.ImageRows;
+@@ -91,6 +118,7 @@ pub const Images = struct {
+         v.saved.deinit(v.gpa);
+         v.spans.deinit(v.gpa);
+         if (v.tower) |*t| t.deinit();
++        v.freeAxes();
+         v.gpa.free(v.host_map);
+         v.map.free();
+         v.rows.free();
+@@ -100,7 +128,7 @@ pub const Images = struct {
+ 
+     /// Device bytes the tower and the buffers hold.
+     pub fn bytes(v: *const Images) u64 {
+-        var total: u64 = (if (v.tower) |t| t.bytes else 0) + v.rows.len + v.map.len;
++        var total: u64 = (if (v.tower) |t| t.bytes else 0) + v.rows.len + v.map.len + if (v.axes) |x| x.buf.len else 0;
+         var it = v.saved.valueIterator();
+         while (it.next()) |owner| total += owner.rows.len;
+         return total;
+@@ -111,7 +139,7 @@ pub const Images = struct {
+         if (v.slot == slot) return;
+         if (!v.saved.contains(slot)) try v.saved.ensureUnusedCapacity(v.gpa, 1);
+         const next = if (v.saved.fetchRemove(slot)) |entry| entry.value else Saved{
+-            .rows = try cuda.DeviceBuffer.alloc(v.d, @as(usize, try v.rowLimit()) * vcfg.out_hidden * 2),
++            .rows = try cuda.DeviceBuffer.alloc(v.d, @as(usize, try v.rowLimit()) * v.width * 2),
+         };
+         v.saved.putAssumeCapacity(v.slot, .{ .rows = v.rows, .spans = v.spans });
+         v.rows = next.rows;
+@@ -142,7 +170,7 @@ pub const Images = struct {
+     }
+ 
+     pub fn streamBytes(v: *const Images) usize {
+-        return @as(usize, v.rowLimit() catch unreachable) * vcfg.out_hidden * 2;
++        return @as(usize, v.rowLimit() catch unreachable) * v.width * 2;
+     }
+ 
+     /// No rows splice into any pass until another begins (each request's prompt pass starts here).
+@@ -164,25 +192,32 @@ pub const Images = struct {
+         var row: u32 = 0;
+         for (images) |img| {
+             if (img.gh * img.gw != img.tokens * vcfg.patches_per_token) return error.ImageOutOfStep;
+-            if (img.at + img.tokens <= from) continue; // in the kept state already
++            const w = img.gw / vcfg.merge;
++            if (w == 0) return error.ImageOutOfStep;
++            if (img.at + img.tokens <= from) { // in the kept state already: its rows' places count, on GLM-5.4
++                if (v.axes != null) try v.spans.append(v.gpa, .{ .at = img.at, .n = img.tokens, .row = Span.held, .w = w });
++                continue;
++            }
+             if (img.tokens > (try v.rowLimit()) -| row) return error.ImageRows; // the server holds a request to its limits
+-            try encode(t, &v.run, img.pixels, .{ 1, img.gh, img.gw }, v.rows.ptr + @as(u64, row) * vcfg.out_hidden * 2);
+-            try v.spans.append(v.gpa, .{ .at = img.at, .n = img.tokens, .row = row });
++            try encode(t, &v.run, img.pixels, .{ 1, img.gh, img.gw }, v.rows.ptr + @as(u64, row) * v.width * 2);
++            try v.spans.append(v.gpa, .{ .at = img.at, .n = img.tokens, .row = row, .w = w });
+             row += img.tokens;
+         }
++        std.mem.sort(Span, v.spans.items, {}, Span.before);
+         v.slot = slot;
+     }
+ 
+-    /// The other ranks: rank 0's spans (as `words`: at, n, row a span) on `slot`; the rows arrive into `rows` next.
++    /// The other ranks: rank 0's spans (as `words`: at, n, row, w a span) on `slot`; the rows arrive into `rows` next.
+     pub fn take(v: *Images, slot: u32, words: []const u32) !void {
+         try v.activate(slot);
+         v.clear();
+         errdefer v.clear();
+-        if (words.len % 3 != 0) return error.BadStep;
++        if (words.len % 4 != 0) return error.BadStep;
+         var i: usize = 0;
+-        while (i < words.len) : (i += 3) {
+-            const sp: Span = .{ .at = words[i], .n = words[i + 1], .row = words[i + 2] };
+-            if (sp.row > try v.rowLimit() or sp.n > (try v.rowLimit()) - sp.row) return error.ImageRows;
++        while (i < words.len) : (i += 4) {
++            const sp: Span = .{ .at = words[i], .n = words[i + 1], .row = words[i + 2], .w = words[i + 3] };
++            if (sp.w == 0) return error.BadStep;
++            if (sp.row != Span.held) if (sp.row > try v.rowLimit() or sp.n > (try v.rowLimit()) - sp.row) return error.ImageRows;
+             try v.spans.append(v.gpa, sp);
+         }
+         v.slot = slot;
+@@ -191,7 +226,9 @@ pub const Images = struct {
+     /// Image rows the spans hold (what crosses to the other ranks).
+     pub fn rowCount(v: *const Images) usize {
+         var n: usize = 0;
+-        for (v.spans.items) |sp| n = @max(n, sp.row + sp.n);
++        for (v.spans.items) |sp| if (sp.row != Span.held) {
++            n = @max(n, sp.row + sp.n);
++        };
+         return n;
+     }
+ 
+@@ -204,7 +241,7 @@ pub const Images = struct {
+         var any = false;
+         for (v.host_map[0..n], lo..) |*m, p| {
+             m.* = -1;
+-            for (v.spans.items) |sp| if (p >= sp.at and p < sp.at + sp.n) {
++            for (v.spans.items) |sp| if (sp.row != Span.held and p >= sp.at and p < sp.at + sp.n) {
+                 m.* = @intCast(sp.row + (p - sp.at));
+                 any = true;
+             };
+@@ -216,11 +253,18 @@ pub const Images = struct {
+         a.add(emb);
+         a.add(v.map.ptr);
+         a.add(@as(c_int, @intCast(n)));
+-        a.add(@as(c_int, @intCast(vcfg.out_hidden)));
++        a.add(@as(c_int, @intCast(v.width)));
+         a.add(@as(c_int, @intCast(copies)));
+         try cuda_pdl.launch(v.run.f.inject, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, s, &a);
+     }
+ 
++    /// `slot`'s rows [lo, lo + out.len) as cuda_axes.shifts has them; false, and zeros, where it holds no image.
++    pub fn shifted(v: *const Images, slot: u32, out: [][3]i32, lo: usize) bool {
++        const spans: []const Span = if (slot == v.slot) v.spans.items else if (v.saved.getPtr(slot)) |s| s.spans.items else &.{};
++        @import("cuda_axes.zig").shifts(out, spans, lo);
++        return spans.len > 0;
++    }
++
+     /// The words for a prepare error the server cannot word (a JPEG library this machine lacks).
+     pub const explain = image.decoderProblem;
+ 
+@@ -236,7 +280,7 @@ pub const Images = struct {
+ };
+ 
+ /// Rank 0 with a checkpoint that reads videos: when no video library loads, the rows set aside for them say so.
+-fn noteVideo(a: std.mem.Allocator, io: std.Io, tokens: u32) void {
++fn noteVideo(a: std.mem.Allocator, io: std.Io, tokens: u32, width: u32) void {
+     if (tokens <= 64) return; // the flag's floor
+     const sys = @import("sys");
+     const libs = sys.optional_libraries;
+@@ -244,20 +288,20 @@ fn noteVideo(a: std.mem.Allocator, io: std.Io, tokens: u32) void {
+     if (libs.found(libs.spec(.video), a, sys, exe)) return;
+     var buf: [256]u8 = undefined;
+     std.log.warn("{s}", .{libs.spec(.video).message}); // native open's boundary mutes libs.warn here
+-    std.log.warn("{s}", .{videoRows(&buf, tokens)});
++    std.log.warn("{s}", .{videoRows(&buf, tokens, width)});
+ }
+ 
+ /// The rows note: `tokens` bf16 rows of the language model's width a stream, and the 64 of the flag's floor.
+-fn videoRows(buf: []u8, tokens: u32) []const u8 {
+-    const row = vcfg.out_hidden * 2;
+-    const text = "GLM-5.3-Flash on CUDA: no video library loads, so no request fills the {d} MiB each stream's plan sets " ++
++fn videoRows(buf: []u8, tokens: u32, width: u32) []const u8 {
++    const row = @as(usize, width) * 2;
++    const text = "GLM on CUDA: no video library loads, so no request fills the {d} MiB each stream's plan sets " ++
+         "aside for --vision-video-tokens {d}'s rows; --vision-video-tokens 64 on every rank sets aside {d} KiB";
+     return std.fmt.bufPrint(buf, text, .{ (@as(usize, tokens) * row) >> 20, tokens, (64 * row) >> 10 }) catch buf[0..0];
+ }
+ 
+ test "a splice's map: rows inside a span take its rows, others keep their embedding" {
+     var host: [8]i32 = undefined;
+-    const spans = [_]Span{ .{ .at = 3, .n = 2, .row = 0 }, .{ .at = 6, .n = 4, .row = 2 } };
++    const spans = [_]Span{ .{ .at = 3, .n = 2, .row = 0, .w = 1 }, .{ .at = 6, .n = 4, .row = 2, .w = 2 } };
+     for (&host, 2..) |*m, p| {
+         m.* = -1;
+         for (spans) |sp| if (p >= sp.at and p < sp.at + sp.n) {
+@@ -278,8 +322,8 @@ test "a request with images and a video holds the sum of both row budgets" {
+ 
+ test "a follower's failed image admission clears its partial spans, and the same admission then succeeds" {
+     const a = std.testing.allocator;
+-    var words: [3 * 128]u32 = undefined;
+-    for (0..128) |i| words[3 * i ..][0..3].* = .{ @intCast(i), 1, @intCast(i) };
++    var words: [4 * 128]u32 = undefined;
++    for (0..128) |i| words[4 * i ..][0..4].* = .{ @intCast(i), 1, @intCast(i), 1 };
+     for (0..8) |offset| {
+         var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = offset, .resize_fail_index = 0 });
+         var v: Images = undefined;
+@@ -303,8 +347,8 @@ test "a follower's failed image admission clears its partial spans, and the same
+ 
+ test "with no video library, the rows note names the MiB --vision-video-tokens sets aside a stream and the floor's" {
+     var buf: [256]u8 = undefined;
+-    try std.testing.expectEqualStrings("GLM-5.3-Flash on CUDA: no video library loads, so no request fills the 128 MiB each stream's plan sets aside for --vision-video-tokens 16384's rows; --vision-video-tokens 64 on every rank sets aside 512 KiB", videoRows(&buf, 16384));
+-    try std.testing.expectEqualStrings("GLM-5.3-Flash on CUDA: no video library loads, so no request fills the 8 MiB each stream's plan sets aside for --vision-video-tokens 1024's rows; --vision-video-tokens 64 on every rank sets aside 512 KiB", videoRows(&buf, 1024));
++    try std.testing.expectEqualStrings("GLM on CUDA: no video library loads, so no request fills the 128 MiB each stream's plan sets aside for --vision-video-tokens 16384's rows; --vision-video-tokens 64 on every rank sets aside 512 KiB", videoRows(&buf, 16384, vcfg.out_hidden));
++    try std.testing.expectEqualStrings("GLM on CUDA: no video library loads, so no request fills the 8 MiB each stream's plan sets aside for --vision-video-tokens 1024's rows; --vision-video-tokens 64 on every rank sets aside 512 KiB", videoRows(&buf, 1024, vcfg.out_hidden));
+ }
+ 
+ test "a row budget whose image and video sum overflows is refused" {
+diff --git a/zig/src/families/glm/cuda_images_interleave_test.zig b/zig/src/families/glm/cuda_images_interleave_test.zig
+index e9bea3c9d..daf53b7ed 100644
+--- a/zig/src/families/glm/cuda_images_interleave_test.zig
++++ b/zig/src/families/glm/cuda_images_interleave_test.zig
+@@ -107,11 +107,11 @@ fn run(other_media: bool) !void {
+     }
+     Fake.launches = 0;
+     Fake.ordered_uploads = 0;
+-    try v.take(7, &.{ 2048, 2, 0 });
++    try v.take(7, &.{ 2048, 2, 0, 1 });
+     try v.splice(stream, 7, 0, 2048, 0x3000, 4);
+     try std.testing.expectEqual(@as(usize, 0), Fake.launches);
+     // A's image is past its first 2048-row chunk. B is a shorter text or different-media prompt.
+-    try v.take(8, if (other_media) &.{ 1, 1, 0 } else &.{});
++    try v.take(8, if (other_media) &.{ 1, 1, 0, 1 } else &.{});
+     try v.splice(stream, 7, 2048, 2050, 0x3000, 4);
+     try std.testing.expectEqual(@as(usize, 1), Fake.launches);
+     try std.testing.expectEqual(@as(usize, 1), Fake.ordered_uploads);
+@@ -124,12 +124,12 @@ fn run(other_media: bool) !void {
+         try std.testing.expectEqual(a_rows, Fake.feature);
+     }
+     v.release(7);
+-    try v.take(7, &.{ 2050, 1, 0 });
++    try v.take(7, &.{ 2050, 1, 0, 1 });
+     try v.splice(stream, 7, 2050, 2051, 0x3000, 4);
+     try std.testing.expect(Fake.feature != a_rows);
+     try std.testing.expectEqual(@as(i32, 0), map[0]);
+     // A restored prefix needs only the suffix's spans; a failed B admission does not clear A.
+-    try std.testing.expectError(error.ImageRows, v.take(8, &.{ 1, 2, 4 }));
++    try std.testing.expectError(error.ImageRows, v.take(8, &.{ 1, 2, 4, 1 }));
+     try v.splice(stream, 7, 2048, 2051, 0x3000, 4);
+     try std.testing.expectEqualSlices(i32, &.{ -1, -1, 0 }, map[0..3]);
+ }
+@@ -178,14 +178,14 @@ test "slot 0's stream released while another slot is bound leaves that slot's ow
+         v.rows.free();
+         v.spans.deinit(a);
+     }
+-    try v.take(0, &.{ 1, 2, 0 });
+-    try v.take(5, &.{ 3, 1, 0 }); // slot 0's rows and spans are put aside
++    try v.take(0, &.{ 1, 2, 0, 1 });
++    try v.take(5, &.{ 3, 1, 0, 1 }); // slot 0's rows and spans are put aside
+     v.release(0); // slot 0's stream ends first: its rows go
+     v.release(5); // then slot 5's: its buffer is slot 0's from here
+     try std.testing.expectEqual(@as(u32, 0), v.slot);
+     try std.testing.expectEqual(@as(usize, 0), v.spans.items.len);
+     try std.testing.expectEqual(@as(usize, 0), v.saved.count());
+-    try v.take(0, &.{ 1, 2, 0 });
++    try v.take(0, &.{ 1, 2, 0, 1 });
+     try v.splice(stream, 0, 0, 4, 0x3000, 1);
+     try std.testing.expectEqualSlices(i32, &.{ -1, 0, 1, -1 }, map[0..4]);
+ }
+diff --git a/zig/src/families/glm/cuda_index_share.zig b/zig/src/families/glm/cuda_index_share.zig
+index 25bae3125..a7ca89525 100644
+--- a/zig/src/families/glm/cuda_index_share.zig
++++ b/zig/src/families/glm/cuda_index_share.zig
+@@ -98,6 +98,7 @@ pub fn share(f: *const fw.Forward, r: fw.Rank, l: dsa_block.Layer, di: usize, pr
+     const b = r.b;
+     const ix = l.index;
+     const g = ix.geom;
++    if (b.dsa.axes != null) return; // image rows' queries are roped a stream at a time
+     if (!f.index_share or set.dscore == null or b.prefill or !ix.own or r.segs.len < 2) return;
+     const page_pools = pagePools(g);
+     if (page_pools == 0 or page_pools % 64 != 0) return;
+diff --git a/zig/src/families/glm/cuda_link.zig b/zig/src/families/glm/cuda_link.zig
+index f4e1c8af3..7d63e7690 100644
+--- a/zig/src/families/glm/cuda_link.zig
++++ b/zig/src/families/glm/cuda_link.zig
+@@ -7,10 +7,10 @@ pub fn linkCapacity(cap: usize, media: ?images_mod.Limits) !usize {
+     const frames: usize = (@as(usize, lim.max_frames) + 1) / 2;
+     const pairs = std.math.mul(usize, frames, lim.max_videos) catch return error.TooManyImages;
+     const spans = std.math.add(usize, pairs, lim.max_images) catch return error.TooManyImages;
+-    const words = std.math.mul(usize, spans, 3) catch return error.TooManyImages;
++    const words = std.math.mul(usize, spans, 4) catch return error.TooManyImages;
+     return @max(cap, words);
+ }
+ 
+ test "a small text context still sizes the link for every offered media span" {
+-    try std.testing.expectEqual(@as(usize, 792), try linkCapacity(64, .{ .image_tokens = 2048, .max_images = 8, .video_tokens = 4096, .max_videos = 2, .max_frames = 256 }));
++    try std.testing.expectEqual(@as(usize, 1056), try linkCapacity(64, .{ .image_tokens = 2048, .max_images = 8, .video_tokens = 4096, .max_videos = 2, .max_frames = 256 }));
+ }
+diff --git a/zig/src/families/glm/cuda_mtp_shared.zig b/zig/src/families/glm/cuda_mtp_shared.zig
+index 53f137e20..87199a8f4 100644
+--- a/zig/src/families/glm/cuda_mtp_shared.zig
++++ b/zig/src/families/glm/cuda_mtp_shared.zig
+@@ -37,6 +37,7 @@ pub fn mtpMode(f: *const fw.Forward, ids: []const i32, hidden: []const u64, prop
+     if (!f.ranks[0].b.prefill and k_prop > engine.max_shared) return error.WindowTooWide;
+     const c = &f.ranks[0].w.config;
+     const D: usize = c.hidden;
++    if (c.loop.body > 0) try @import("cuda_axes.zig").place(f, n, true);
+     for (f.ranks, hidden) |r, h| {
+         if (r.w.mtp == null) return error.NoMtpHead;
+         if (n == 0 or n > r.b.rows or r.b.prefill or r.segs.len != seg0.len) return error.BadWindow;
+diff --git a/zig/src/families/glm/cuda_prefill_production_test.zig b/zig/src/families/glm/cuda_prefill_production_test.zig
+index 426444117..53acd41d9 100644
+--- a/zig/src/families/glm/cuda_prefill_production_test.zig
++++ b/zig/src/families/glm/cuda_prefill_production_test.zig
+@@ -129,7 +129,7 @@ const BatchState = struct {
+     pub fn setMtpLen(_: *BatchState, _: cuda.Stream, _: usize) !void {}
+ };
+ const BatchSeq = struct { st: BatchState = .{} };
+-const BatchSeg = struct { st: *BatchState, row0: usize, rows: usize };
++const BatchSeg = struct { st: *BatchState, row0: usize, rows: usize, image_slot: u32 = 0 };
+ const BatchBuffers = struct { logits: u64 = 0x1000, fnormed: u64 = 0x2000 };
+ const BatchRank = struct { w: *u8, st: *BatchState, b: *BatchBuffers, segs: []const BatchSeg = &.{} };
+ const BatchDrafter = struct {
+diff --git a/zig/src/families/glm/cuda_prompt_pieces.zig b/zig/src/families/glm/cuda_prompt_pieces.zig
+index ab244ab8f..7e522a21d 100644
+--- a/zig/src/families/glm/cuda_prompt_pieces.zig
++++ b/zig/src/families/glm/cuda_prompt_pieces.zig
+@@ -120,7 +120,7 @@ pub fn run(e: *Engine, pieces: []const Piece, marks: ?[]const ?engine.Marks, fir
+     var rows: usize = 0;
+     for (pieces, 0..) |p, k| {
+         try e.bind(p.slot);
+-        segs[k] = .{ .st = &e.cur.st, .row0 = rows, .rows = p.rows };
++        segs[k] = .{ .st = &e.cur.st, .row0 = rows, .rows = p.rows, .image_slot = p.slot };
+         @memcpy(ids[rows..][0..p.rows], p.part[0..p.rows]);
+         rows += p.rows;
+     }
+diff --git a/zig/src/families/glm/cuda_prompts.zig b/zig/src/families/glm/cuda_prompts.zig
+index e59258ded..c4591a066 100644
+--- a/zig/src/families/glm/cuda_prompts.zig
++++ b/zig/src/families/glm/cuda_prompts.zig
+@@ -39,7 +39,7 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
+     for (parts, 0..) |p, k| {
+         try e.bind(p.slot);
+         if (e.cur.st.pos != 0 or e.cur.st.mtp_len != 0) return error.BadPrompts;
+-        segs[k] = .{ .st = &e.cur.st, .row0 = rows, .rows = p.ids.len };
++        segs[k] = .{ .st = &e.cur.st, .row0 = rows, .rows = p.ids.len, .image_slot = p.slot };
+         @memcpy(ids[rows..][0..p.ids.len], p.ids);
+         rows += p.ids.len;
+     }
+diff --git a/zig/src/families/glm/cuda_sparse.zig b/zig/src/families/glm/cuda_sparse.zig
+index aae5158e2..b2a9b6450 100644
+--- a/zig/src/families/glm/cuda_sparse.zig
++++ b/zig/src/families/glm/cuda_sparse.zig
+@@ -97,10 +97,16 @@ pub fn decodeSelect(
+ 
+ /// sparse.index_update: the window's LayerNormed (and roped) index keys and gates into ik, ig; completed pools into pk.
+ pub fn indexUpdate(set: glue.Set, stream: cuda.Stream, k_raw: u64, k_stride: usize, gate: u64, ln_w: u64, ln_b: u64, ape: u64, ik: u64, ig: u64, pk: u64, t: latent.Table, pos: u64, rows: usize, g: Geometry) !void {
++    return indexUpdateAxes(set, stream, k_raw, k_stride, gate, ln_w, ln_b, ape, ik, ig, pk, t, pos, rows, g, 0);
++}
++
++/// indexUpdate with each row's keys roped at its own `axes` (cuda_axes.zig; 0: every row at its position).
++pub fn indexUpdateAxes(set: glue.Set, stream: cuda.Stream, k_raw: u64, k_stride: usize, gate: u64, ln_w: u64, ln_b: u64, ape: u64, ik: u64, ig: u64, pk: u64, t: latent.Table, pos: u64, rows: usize, g: Geometry, axes: u64) !void {
+     try g.check();
+     var a: cuda.Args = .{};
+     inline for (.{ k_raw, @as(i64, @intCast(k_stride)), gate, ln_w, ln_b, ik, ig, pos, @as(f32, 1e-6), @as(c_int, @intCast(g.rope)), g.inv }) |v| a.add(v);
+-    try cuda_pdl.launch(set.glue.index_write, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 32 } }, stream, &a);
++    if (axes != 0) a.add(axes);
++    try cuda_pdl.launch(if (axes != 0) set.glue.index_write_axes else set.glue.index_write, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 32 } }, stream, &a);
+     var b: cuda.Args = .{};
+     inline for (.{ ik, ig, ape, pk, pos, @as(i64, @intCast(rows)), t.pt, @as(i64, @intCast(t.ps)), @as(c_int, @intCast(g.pool)) }) |v| b.add(v);
+     try cuda_pdl.launch(set.glue.pool_keys, .{ .grid = .{ .x = @intCast(rows / g.pool + 2) }, .block = .{ .x = 32 } }, stream, &b);
+diff --git a/zig/tests/cuda/glm_loop_tests.zig b/zig/tests/cuda/glm_loop_tests.zig
+index 808c48ca2..65bdb28bf 100644
+--- a/zig/tests/cuda/glm_loop_tests.zig
++++ b/zig/tests/cuda/glm_loop_tests.zig
+@@ -332,6 +332,82 @@ pub fn run(gpu: Gpu, checkpoint: []const u8, refs: []const u8, layers_text: []co
+     };
+ }
+ 
++/// The images a reference holds in prompt `name`, as rank 0 sends those a kept state already has: places, no rows.
++fn placed(a: std.mem.Allocator, ref: *core.Checkpoint, name: []const u8) ![]const u32 {
++    const x = try ref.get(try std.fmt.allocPrint(a, "{s}.spans", .{name}));
++    const spans = try a.alloc([3]i32, x.bytes.len / 12);
++    @memcpy(std.mem.sliceAsBytes(spans), x.bytes);
++    const words = try a.alloc(u32, 4 * spans.len);
++    for (spans, 0..) |s, i| words[4 * i ..][0..4].* = .{ @intCast(s[0]), @intCast(s[1]), glm.images.Span.held, @intCast(s[2]) };
++    return words;
++}
++
++/// `glm-loop-images <ckpt> <refs>`: rows at an image's times, heights and widths against transformers' own.
++pub fn imagesRun(gpu: Gpu, checkpoint: []const u8, refs: []const u8) !void {
++    var arena = std.heap.ArenaAllocator.init(gpu.gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var lib = try cuda.nccl.Library.open();
++    defer lib.close();
++    const comm = try @import("glm_lanes_tests.zig").openComm(gpu, &lib, 0, 1, "");
++    defer _ = lib.api.ncclCommDestroy(comm);
++    var problem: []const u8 = "";
++    var set = glm.ranks.Settings.read(&glm.ranks.environment, &problem) catch |err| {
++        std.debug.print("REFUSE {s}\n", .{problem});
++        return err;
++    };
++    set.pair = false;
++    const e = try glm.engine.Engine.init(gpu.gpa, gpu.io, gpu.d, gpu.ctx, checkpoint, &lib, comm, 0, 1, .{ .capacity = 4096, .mtp = false, .settings = set });
++    defer e.deinit();
++    const v = (try glm.images.Images.init(gpu.gpa, gpu.io, gpu.d, e.stream, checkpoint, .{ .image_tokens = 64, .max_images = 4 }, glm.forward.prefill_rows + 1, false, .{}, &problem)) orelse return error.NoVisionTower;
++    defer v.deinit();
++    e.images = v;
++    defer e.images = null;
++    var fp32 = try core.Checkpoint.openModelPrefix(gpu.gpa, gpu.io, try std.fs.path.join(a, &.{ refs, "fp32" }), "");
++    defer core.checkpoint.cache.close(&fp32);
++    var bf16 = try core.Checkpoint.openModelPrefix(gpu.gpa, gpu.io, try std.fs.path.join(a, &.{ refs, "bf16" }), "");
++    defer core.checkpoint.cache.close(&bf16);
++    const both: Refs = .{ .fp32 = &fp32, .bf16 = &bf16 };
++    const ids_t = try fp32.get("ids");
++    const ids = try a.alloc(u32, ids_t.bytes.len / 4);
++    @memcpy(std.mem.sliceAsBytes(ids), ids_t.bytes);
++    for ([_]usize{ 0, 3 }) |drafts| for (prompts) |p| {
++        try e.begin(null);
++        try v.take(e.slot, try placed(a, &fp32, p.name));
++        _ = try e.prefill(ids[0..p.len], null, null, null);
++        const rows = if (p.len % glm.engine.prompt_rows == 0) glm.engine.prompt_rows else p.len % glm.engine.prompt_rows;
++        var pass: Sums = .{};
++        try compare(gpu, a, e, both, e.bp.hidden, rows, tail, try std.fmt.allocPrint(a, "{s}.step0.final", .{p.name}), &pass);
++        try steps(gpu, a, e, both, p, ids, drafts, &.{});
++    };
++    const D = e.c.hidden;
++    const more = 140;
++    var runs: [3][more][]u16 = undefined;
++    for (&runs) |*set_| for (set_) |*row| {
++        row.* = try a.alloc(u16, D);
++    };
++    const same = struct {
++        fn rows(x: *const [more][]u16, y: *const [more][]u16) usize {
++            var n: usize = 0;
++            for (x, y) |s, t| n += @intFromBool(std.mem.eql(u16, s, t));
++            return n;
++        }
++    }.rows;
++    for ([_]usize{ 100, 2300 }, [_][]const u8{ "short", "long" }) |len, name| {
++        // a 1 x 1 image moves nothing: the axes' kernels must then give the text kernels' bytes
++        for ([_][]const u32{ &.{}, &.{ 20, 1, glm.images.Span.held, 1 }, try placed(a, &fp32, name) }, &runs) |words, *out| {
++            try e.begin(null);
++            try v.take(e.slot, words);
++            _ = try e.prefill(ids[0..len], null, null, null);
++            try check.expect((e.bp.dsa.axes != null) == (words.len > 0), "{s}: the axes run exactly where the stream holds an image", .{name});
++            try trail(gpu, e, ids[len..], out);
++        }
++        try check.expect(same(&runs[0], &runs[1]) == more, "{s}: an image that moves nothing changed {d} of {d} rows", .{ name, more - same(&runs[0], &runs[1]), more });
++        try check.expect(same(&runs[0], &runs[2]) == 0, "{s}: {d} rows did not notice the images", .{ name, same(&runs[0], &runs[2]) });
++        check.pass("{s}: an image that moves nothing gives text's bytes for {d} steps, and one that moves its rows gives others", .{ name, more });
++    }
++}
++
+ /// A stream's rows of one pass, and how many of them it keeps.
+ const Rows = struct { slot: u32, ids: []const u32, keep: usize };
+ 
+@@ -389,7 +465,7 @@ pub fn streamsRun(gpu: Gpu, checkpoint: []const u8) !void {
+     var at: [n]usize = lens;
+     const token = struct {
+         fn of(stream: usize, i: usize) u32 {
+-            return @intCast(100 + (i * 7919 + stream * 101 + i / 64 * 31) % 5000);
++            return @intCast(100 + (i * 7919 + stream * 101 + i / 64 * 31) % 1100);
+         }
+         fn run(al: std.mem.Allocator, stream: usize, from: usize, rows: usize) ![]const u32 {
+             const out = try al.alloc(u32, rows);
+diff --git a/zig/tests/cuda/main.zig b/zig/tests/cuda/main.zig
+index b48f0c25a..7e2dd52e8 100644
+--- a/zig/tests/cuda/main.zig
++++ b/zig/tests/cuda/main.zig
+@@ -531,6 +531,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     if (std.mem.eql(u8, cmd, "moe-glue")) return moe_glue_tests.run(gpu);
+     if (std.mem.eql(u8, cmd, "dense-rows")) return dense_rows_tests.run(gpu);
+     if (std.mem.eql(u8, cmd, "train-pack")) return train_pack.run(gpu, try arg(rest, 0), try arg(rest, 1), if (rest.len > 2) try std.fmt.parseInt(usize, rest[2], 10) else 24);
++    if (std.mem.eql(u8, cmd, "glm-loop-images")) return @import("glm_loop_tests.zig").imagesRun(gpu, try arg(rest, 0), try arg(rest, 1));
+     if (std.mem.eql(u8, cmd, "glm-loop-streams")) return @import("glm_loop_tests.zig").streamsRun(gpu, try arg(rest, 0));
+     if (std.mem.eql(u8, cmd, "glm-loop-resume")) return @import("glm_loop_tests.zig").resumeRun(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
+     if (std.mem.eql(u8, cmd, "glm-lanes-cover")) return glm_lanes_tests.coverCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
+-- 
+2.53.0
+

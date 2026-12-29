@@ -1,0 +1,22 @@
+{
+ "version": 1,
+ "files": [
+  {
+   "path": "LICENSE",
+   "size": 4261,
+   "sha256": "12802fe4b47b1bf247a923efa228ae1ccff067430685800e29c5690aa0eb8c04"
+  },
+  {
+   "path": "config.json",
+   "size": 2028,
+   "sha256": "caae79d26fdd0a066a1f57c0e5b3b431783ec07b19a789991d41b0fa4d21197b"
+  },
+  {
+   "path": "model.safetensors",
+   "size": 3842893808,
+   "sha256": "be3a4dae6ebc91356f2a98324f77bbd9924c7a2f7bb0856f712a16d5908be678"
+  }
+ ],
+ "repo": "Inferact/GLM-5.4-DFlash2",
+ "revision": "395bae955efe3bb37d8ad810dc7c2faf61abc1bb"
+}

@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:44:05 +1100
+Subject: [PATCH] glm: keep GLM-5.4's second keys with a kept prompt
+
+A resumed prompt needs the looped layers' own keys of the last 127
+tokens. They are saved with the kept state and put back on a restore.
+glm-loop-check compares resumed runs with fresh ones.
+Refs #11549
+---
+ zig/src/families/glm/cuda_loop.zig            | 44 +++++++++++-
+ zig/src/families/glm/cuda_snapshot_layout.zig | 17 ++++-
+ .../glm/cuda_snapshot_layout_test.zig         | 33 +++++++++
+ zig/src/families/glm/cuda_snapshots.zig       |  3 +
+ zig/src/families/glm/cuda_state.zig           |  2 +-
+ zig/tests/cuda/glm_loop_tests.zig             | 67 ++++++++++++++++++-
+ 6 files changed, 160 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+index 7f37ad2b6..f142e2036 100644
+--- a/zig/src/families/glm/cuda_loop.zig
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -12,8 +12,10 @@ const weights = @import("cuda_weights.zig");
+ 
+ /// Rows each second key set holds: a prompt chunk's, the window before it and a verify window's rollback, and room.
+ pub const key_rows = 2560;
++/// Rows before its own that a row reads of its layer's second key set (the release's window of 128, itself included).
++const reach = 127;
+ /// The rows before a pass a rebase keeps: the window its first row reads, and a verify window's rolled back rows.
+-const keep_rows = 128 + fw.window_rows;
++const keep_rows = reach + 1 + fw.window_rows;
+ /// torch.nn.functional.rms_norm's default epsilon, fp32's own on a bf16 tensor too, which the gate's norm takes.
+ pub const gate_eps: f32 = std.math.floatEps(f32);
+ 
+@@ -70,7 +72,7 @@ pub const Keys = struct {
+     }
+ 
+     /// Looped layer `i`'s set, a whole number of rows from `lc`, so one token list reaches both.
+-    fn at(k: *const Keys, i: usize, lc: u64) !u64 {
++    pub fn at(k: *const Keys, i: usize, lc: u64) !u64 {
+         const p = k.buf.ptr + i * stride(k.row);
+         const past = @mod(try apart(p, lc), @as(i64, @intCast(k.row)));
+         const set = if (past == 0) p else p + (k.row - @as(u64, @intCast(past)));
+@@ -79,13 +81,34 @@ pub const Keys = struct {
+         return set;
+     }
+ 
++    /// Rows below `pos` a kept state carries of each set: those the row at `pos` reads.
++    pub fn kept(pos: usize) usize {
++        return @min(pos, reach);
++    }
++
++    /// Whether each set still has the rows a state kept at `pos` carries.
++    pub fn holds(k: *const Keys, pos: usize) bool {
++        return pos <= k.end and pos - kept(pos) >= k.base;
++    }
++
++    /// The sets as a restore to `pos` leaves them: the kept rows at the front, whatever the slot held before.
++    pub fn hold(k: *Keys, pos: usize) void {
++        k.base = pos - kept(pos);
++        k.end = pos;
++    }
++
++    /// Where looped layer `i`'s kept rows start. Meaningful bytes only where `holds(pos)`; a sizing plan reads none.
++    pub fn keptAt(k: *const Keys, i: usize, lc: u64, pos: usize) !u64 {
++        return try k.at(i, lc) +% (pos - kept(pos)) * k.row -% k.base * k.row;
++    }
++
+     /// Room for `rows` rows at `pos`; when they run past the end, the rows a pass still reads move to the front.
+     fn ready(k: *Keys, stream: cuda.Stream, caches: []const dsa_block.Caches, pos: usize, rows: usize) !void {
+         if (pos == 0) {
+             k.base = 0;
+             k.end = 0;
+         }
+-        if (pos > k.end or pos < k.base or (k.base > 0 and pos - k.base < 127)) return error.LoopKeysMissing;
++        if (pos > k.end or pos < k.base or (k.base > 0 and pos - k.base < reach)) return error.LoopKeysMissing;
+         if (rows > key_rows - keep_rows) return error.BadWindow;
+         if (pos + rows > k.base + key_rows) {
+             const nb = pos - keep_rows; // past key_rows, so past keep_rows
+@@ -239,6 +262,21 @@ test "GLM-5.4 config: each looped layer finds its indexed layer's picks, seven l
+     try std.testing.expectEqual(@as(usize, 6), group(&c, 53));
+ }
+ 
++test "GLM-5.4 config: a kept state's second keys are the 127 rows before it, and a restore finds them at the front" {
++    const row = 1152;
++    var k: Keys = .{ .buf = .{ .ptr = 0x7000000, .len = 28 * Keys.stride(row), .d = undefined }, .row = row };
++    k.base = 1000;
++    k.end = 3000;
++    try std.testing.expect(k.holds(3000) and k.holds(1127) and !k.holds(1126) and !k.holds(3001));
++    const lc = 0x500100;
++    try std.testing.expectEqual(try k.at(3, lc) + (3000 - 127 - 1000) * row, try k.keptAt(3, lc, 3000));
++    k.hold(3000);
++    try std.testing.expectEqual(try k.at(3, lc), try k.keptAt(3, lc, 3000));
++    try std.testing.expect(k.holds(3000) and k.base == 2873 and k.end == 3000);
++    k.hold(60); // a short prompt keeps every row it has
++    try std.testing.expect(Keys.kept(60) == 60 and k.base == 0 and k.holds(60) and k.holds(0));
++}
++
+ test "GLM-5.4 config: a second key set lies whole rows from its first cache, either side, and inside its own bytes" {
+     const row = 1152;
+     const k: Keys = .{ .buf = .{ .ptr = 0x7000000, .len = 28 * Keys.stride(row), .d = undefined }, .row = row };
+diff --git a/zig/src/families/glm/cuda_snapshot_layout.zig b/zig/src/families/glm/cuda_snapshot_layout.zig
+index b7432b181..8f6489247 100644
+--- a/zig/src/families/glm/cuda_snapshot_layout.zig
++++ b/zig/src/families/glm/cuda_snapshot_layout.zig
+@@ -25,8 +25,10 @@ pub fn halfOf(cur: []const u1, layers: usize, on: bool) ?u1 {
+ pub const Part = walk.Part;
+ /// Latent caches a plan carries at most: full GLM-5.3's 78 DSA layers and its MTP layer (GLM-5.3-Flash: 12).
+ pub const max_caches = 79;
++/// GLM-5.4's second key sets a plan carries at most, one a looped layer (the release: 28).
++const max_looped = 32;
+ pub const Plan = struct {
+-    parts: [5 * max_caches + 3]Part = undefined,
++    parts: [5 * max_caches + 3 + max_looped]Part = undefined,
+     count: usize = 0,
+     len: usize = 0,
+     ids: []const u32 = &.{}, // a paged sequence's pages in row order
+@@ -120,6 +122,7 @@ pub const Plan = struct {
+             if (n > st.capacity) return error.SnapshotShape;
+             try p.rows(st, c, st.mtp_caches, st.caches.len, n);
+         }
++        if (st.loop) |*k| try p.second(st, c, k, at);
+         if (st.mtp_pos_dev < st.arena.buf.ptr or st.mtp_pos_dev - st.arena.buf.ptr > st.arena.buf.len)
+             return error.SnapshotShape;
+         const end = if (st.table != 0) st.table else st.arena.buf.ptr + st.arena.buf.len; // its table stays its own
+@@ -142,6 +145,18 @@ pub const Plan = struct {
+         try p.addCache(st, x, x.pk, pooled, s.pkBytes(), if (x.pks != 0) x.pks else x.ps);
+     }
+ 
++    /// GLM-5.4's second key sets, from their own buffer: the rows the pass after `at` reads.
++    fn second(p: *Plan, st: *const State, c: *const Config, k: *const @import("cuda_loop.zig").Keys, at: usize) !void {
++        const len = @TypeOf(k.*).kept(at) * k.row;
++        if (len == 0) return;
++        if (st.table != 0 or st.caches.len < c.loop.prelude + c.loop.body or c.loop.body > p.parts.len - p.count) return error.SnapshotShape;
++        for (0..c.loop.body) |i| {
++            p.parts[p.count] = .{ .live = try k.keptAt(i, st.caches[c.loop.prelude + i].lc, at), .len = len };
++            p.count += 1;
++            p.len = try std.math.add(usize, p.len, len);
++        }
++    }
++
+     /// A cache's rows: in the arena, or on the sequence's pages, `span` bytes a page (past the store's `shared`).
+     fn addCache(p: *Plan, st: *const State, x: cache.Caches, live: u64, len: usize, span: usize, page: u64) !void {
+         if (x.pt == 0) return p.add(st, live, len);
+diff --git a/zig/src/families/glm/cuda_snapshot_layout_test.zig b/zig/src/families/glm/cuda_snapshot_layout_test.zig
+index 9bb541922..133cb31fe 100644
+--- a/zig/src/families/glm/cuda_snapshot_layout_test.zig
++++ b/zig/src/families/glm/cuda_snapshot_layout_test.zig
+@@ -265,3 +265,36 @@ test "GLM snapshots: TF_GLM_KEPT_SLOT defaults on, parses strictly and every ran
+     try t.expectEqual(@as(u32, 33), all[0].layout);
+     try t.expectEqual(ranks.Mismatch{ .field = .kept_slot, .rank = 1 }, ranks.mismatch(&all).?);
+ }
++
++test "GLM-5.4: a plan carries each looped layer's second keys, 127 rows of them, from where the ring has them" {
++    var d = Fake.driver();
++    var layers: [4]weights.Layer = undefined;
++    for (&layers) |*l| l.mixer = .{ .mla = undefined };
++    var w: weights.Weights = undefined;
++    w.config = .{ .layers = 4, .rope = 64, .kpool = 1, .dsa = true, .loop = .{ .prelude = 1, .body = 2, .coda = 1 } };
++    w.share = try shard.Share.of(&w.config, 0, 1);
++    w.layers = &layers;
++    var st = try state.State.init(t.allocator, &d, &w, 4096);
++    defer st.deinit();
++    const k = &st.loop.?;
++    k.end = 2400;
++    const plan = try layout.Plan.withHalf(&st, &w.config, 2300, null, 0, null);
++    const mine = plan.parts[plan.count - 3 .. plan.count - 1]; // the MTP words come last
++    for (mine, 0..) |p, i| {
++        try t.expectEqual(@as(usize, 127 * 1152), p.len);
++        try t.expectEqual(try k.keptAt(i, st.caches[1 + i].lc, 2300), p.live);
++        try t.expect(p.live >= k.buf.ptr and p.live + p.len <= k.buf.ptr + k.buf.len);
++    }
++    // a restore into a slot whose ring had moved: the same bytes in the same order, at the front
++    k.base = 1800;
++    k.hold(2300);
++    try t.expectEqual(try k.at(1, st.caches[2].lc), try k.keptAt(1, st.caches[2].lc, 2300));
++    const back = try layout.Plan.initFor(&st, &w.config, 2300, null, 0, st.cur);
++    try t.expectEqual(plan.len, back.len);
++    try t.expectEqual(plan.count, back.count);
++    try t.expectEqual(plan.parts[plan.count - 2].len, back.parts[back.count - 2].len);
++    // the keys go with the small bytes a resident cut copies: the slot's ring moves on without it
++    const split = try layout.Plan.residentFor(&st, &w.config, 2300, null, 0, st.cur);
++    try t.expectEqual(back.parts[back.count - 2], split.small.parts[split.small.count - 2]);
++    try t.expectEqual(back.len, split.small.len + split.latent.len);
++}
+diff --git a/zig/src/families/glm/cuda_snapshots.zig b/zig/src/families/glm/cuda_snapshots.zig
+index d8cea739f..91a2ec589 100644
+--- a/zig/src/families/glm/cuda_snapshots.zig
++++ b/zig/src/families/glm/cuda_snapshots.zig
+@@ -57,6 +57,7 @@ pub fn keepAs(e: anytype, id: u64) !void {
+     if (e.snaps.contains(id)) return error.StateKept;
+     if (e.cur.st.pending != 0 or e.cur.st.mtp_len > e.cur.st.pos + @import("cuda_state.zig").window_rows)
+         return error.NotAtMark;
++    if (e.cur.st.loop) |*k| if (!k.holds(e.cur.st.pos)) return error.NotAtMark; // GLM-5.4: its second keys moved on
+     const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
+     const profiled = e.prompt_profs[0] != null;
+     const started: i96 = if (profiled) std.Io.Clock.awake.now(e.io).toNanoseconds() else 0;
+@@ -142,6 +143,7 @@ pub fn restore(e: anytype, id: u64) !void {
+         copyOut(e, e.slot, s.pos);
+         const kept = e.snaps.getPtr(id) orelse return error.NoKeptState;
+         if (kept.home == null) return restore(e, id);
++        if (e.cur.st.loop) |*k| k.hold(kept.pos);
+         var split = try layout.Plan.residentFor(&e.cur.st, &e.c, kept.pos, if (hasHead(e)) kept.mtp_len else null, kept.shared, kept.cur);
+         if (kept.drafter_from != null) _ = try drafter_snap.span(e, &split.small);
+         if (split.small.len != kept.len) return error.SnapshotSize;
+@@ -160,6 +162,7 @@ pub fn restore(e: anytype, id: u64) !void {
+     copyOut(e, e.slot, null);
+     const kept = e.snaps.getPtr(id) orelse return error.NoKeptState;
+     if (kept.len == 0) return error.UnsealedState;
++    if (e.cur.st.loop) |*k| k.hold(kept.pos);
+     var plan = try layout.Plan.initFor(&e.cur.st, &e.c, kept.pos, if (hasHead(e)) kept.mtp_len else null, kept.shared, kept.cur);
+     if (kept.drafter_from != null) _ = try drafter_snap.span(e, &plan);
+     if (plan.len != kept.len) return error.SnapshotSize;
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index 823ab0225..972b4b15c 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -506,7 +506,7 @@ pub const State = struct {
+     pub fn restoreHost(st: *State, stream: cuda.Stream, pos: usize, mtp_len: usize, cur: []const u1, bases: [2]usize) !void {
+         @memcpy(st.cur, cur);
+         st.setBases(bases[0], bases[1]);
+-        if (st.loop) |*k| k.end = 0; // a kept state carries no second keys: the next pass is refused
++        if (st.loop) |*k| k.hold(pos);
+         st.pending = 0;
+         st.prompt = false;
+         try st.setPos(stream, pos);
+diff --git a/zig/tests/cuda/glm_loop_tests.zig b/zig/tests/cuda/glm_loop_tests.zig
+index 603e290a0..541ef195f 100644
+--- a/zig/tests/cuda/glm_loop_tests.zig
++++ b/zig/tests/cuda/glm_loop_tests.zig
+@@ -184,7 +184,71 @@ fn gate(gpu: Gpu, a: std.mem.Allocator, e: *glm.engine.Engine) !void {
+     check.pass("gate: {d} rows from {e} to {e} within a bf16 step of float64", .{ sizes.len, sizes[0], sizes[sizes.len - 1] });
+ }
+ 
+-/// `glm-loop-check <ckpt> <refs> <layers>`: a prompt after `layers` runs; with every layer, 140 steps too.
++/// The hidden row of each of `out.len` one-token steps on `ids`, as stored.
++fn trail(gpu: Gpu, e: *glm.engine.Engine, ids: []const u32, out: [][]u16) !void {
++    var one: [1]glm.forward.Rank = undefined;
++    const f = e.view(&e.bd, &one);
++    for (out, ids[0..out.len]) |row, id| {
++        try f.run(&.{@intCast(id)});
++        try f.commit(1);
++        try e.stream.synchronize();
++        try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(row.ptr, e.bd.hidden, row.len * 2), "cuMemcpyDtoH");
++    }
++}
++
++/// Resumed equals fresh, byte for byte, for 140 steps: past the 128-token window's wrap, and past the key rows' move.
++fn resumed(gpu: Gpu, a: std.mem.Allocator, e: *glm.engine.Engine, ids: []const u32) !void {
++    const D = e.c.hidden;
++    const more = 140;
++    try e.prepareSnapshots(8 * e.stateBytes(4096));
++    const sets = try a.alloc([more][]u16, 2);
++    for (sets) |*set| for (set) |*row| {
++        row.* = try a.alloc(u16, D);
++    };
++    const fresh, const again = .{ &sets[0], &sets[1] };
++    const same = struct {
++        fn rows(x: *const [more][]u16, y: *const [more][]u16, name: []const u8, at: usize) !void {
++            for (x, y, 1..) |u, v, step| try check.expect(std.mem.eql(u16, u, v), "resumed at {d}, {s}: step {d} differs from the fresh run", .{ at, name, step });
++            check.pass("resumed at {d}, {s}: 140 steps equal the fresh run's bytes", .{ at, name });
++        }
++    };
++    for ([_][2]usize{ .{ 60, 0 }, .{ 100, 60 }, .{ 2300, 7 }, .{ 2470, 30 } }) |c| {
++        const at = c[0] + c[1];
++        try e.begin(null);
++        _ = try e.prefill(ids[0..c[0]], null, null, null);
++        try trail(gpu, e, ids[c[0]..], again[0..c[1]]);
++        const id = try e.keepState();
++        try trail(gpu, e, ids[at..], fresh);
++        try e.restoreState(id); // from the slot it was kept in
++        try trail(gpu, e, ids[at..], again);
++        try same.rows(fresh, again, "in its own slot", at);
++        try e.begin(null);
++        _ = try e.prefill(ids[150..2550], null, null, null); // another prompt takes the slot
++        try trail(gpu, e, ids[7..], again[0..70]);
++        try e.restoreState(id);
++        try trail(gpu, e, ids[at..], again);
++        try same.rows(fresh, again, "after another prompt", at);
++        e.dropState(id);
++    }
++    // a prompt resumed at its first cut, against the whole prompt at once
++    const cut = glm.engine.prompt_rows;
++    const len = cut + 300;
++    try e.begin(null);
++    _ = try e.prefill(ids[0..len], null, null, null);
++    try trail(gpu, e, ids[len..], fresh);
++    try e.begin(null);
++    _ = try e.prefill(ids[0..cut], null, null, null);
++    const id = try e.keepState();
++    try e.begin(null);
++    _ = try e.prefill(ids[150..400], null, null, null);
++    try e.begin(null);
++    _ = try e.prefill(ids[0..len], .{ .id = id, .at = cut }, null, null);
++    try trail(gpu, e, ids[len..], again);
++    try same.rows(fresh, again, "as a prompt", cut);
++    e.dropState(id);
++}
++
++/// `glm-loop-check <ckpt> <refs> <layers>`: a prompt after `layers` runs; with every layer, 140 steps and resumes.
+ pub fn run(gpu: Gpu, checkpoint: []const u8, refs: []const u8, layers_text: []const u8) !void {
+     var arena = std.heap.ArenaAllocator.init(gpu.gpa);
+     defer arena.deinit();
+@@ -215,6 +279,7 @@ pub fn run(gpu: Gpu, checkpoint: []const u8, refs: []const u8, layers_text: []co
+     @memcpy(std.mem.sliceAsBytes(ids), ids_t.bytes);
+     const both: Refs = .{ .fp32 = &fp32, .bf16 = &bf16 };
+     const whole = layers == e.c.layers;
++    if (whole) try resumed(gpu, a, e, ids);
+     for ([_]usize{ 0, 3 }) |drafts| for (prompts) |p| {
+         if (drafts > 0 and !whole) continue;
+         try e.begin(null);
+-- 
+2.53.0
+

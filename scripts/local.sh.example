@@ -1,0 +1,8 @@
+# Copy to scripts/local.sh (gitignored) and fill in your three Sparks. scripts/config.sh reads it first.
+# Rank 0, the API, is the Spark you run the scripts on ('-'). The others are ssh targets.
+RANK_HOSTS=(- user@spark2 user@spark3)
+# The network interface all three reach each other on, such as their LAN port. `ip -br addr` lists them.
+BOOT_IF=enP7s7
+# MODELS_ROOT=/data/models      # where the weights go, if not ~/models
+# HOST=0.0.0.0                  # serve your network; needs the key below
+# API_KEY_FILE=$HOME/.glm-key

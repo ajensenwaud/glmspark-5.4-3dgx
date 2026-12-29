@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:23:54 +1100
+Subject: [PATCH] glm: use torch's epsilon in GLM-5.4's loop gate
+
+torch's rms_norm adds the fp32 epsilon on a bf16 tensor too. The check
+now compares the gate with float64 on rows small enough to tell.
+Refs #11549
+---
+ zig/src/families/glm/cuda_loop.zig | 13 ++++---
+ zig/tests/cuda/glm_loop_tests.zig  | 55 ++++++++++++++++++++++++++++++
+ 2 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+index 4b53a5fb0..7f37ad2b6 100644
+--- a/zig/src/families/glm/cuda_loop.zig
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -14,8 +14,8 @@ const weights = @import("cuda_weights.zig");
+ pub const key_rows = 2560;
+ /// The rows before a pass a rebase keeps: the window its first row reads, and a verify window's rolled back rows.
+ const keep_rows = 128 + fw.window_rows;
+-/// torch.nn.functional.rms_norm's default epsilon on a bf16 tensor, which the gate's norm takes.
+-const gate_eps: f32 = 0.0078125;
++/// torch.nn.functional.rms_norm's default epsilon, fp32's own on a bf16 tensor too, which the gate's norm takes.
++pub const gate_eps: f32 = std.math.floatEps(f32);
+ 
+ fn has(c: *const cfg.Config) bool {
+     return c.loop.body > 0;
+@@ -220,9 +220,14 @@ fn gate(f: *const fw.Forward, r: fw.Rank, cycle: u32, rows: usize) !void {
+     const c = &r.w.config;
+     const g = r.w.loop_gates[cycle];
+     if (g == 0) return error.NoLoopGates;
++    try gateRows(f.m.ops(), f.stream, r.b.loop.?.input, r.b.x, g, c.hidden, rows);
++}
++
++/// `rows` bf16 rows of `x` in place: each blended with its row of `input` by the gate at `g` ([d weights | bias]).
++pub fn gateRows(ops: cuda.Module, stream: cuda.Stream, input: u64, x: u64, g: u64, d: usize, rows: usize) !void {
+     var a: cuda.Args = .{};
+-    inline for (.{ r.b.loop.?.input, r.b.x, g, g + c.hidden * 2, @as(c_int, @intCast(c.hidden)), gate_eps }) |v| a.add(v);
+-    try cuda_pdl.launch(try f.m.ops().function("tf_glm_loop_gate"), .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, f.stream, &a);
++    inline for (.{ input, x, g, g + d * 2, @as(c_int, @intCast(d)), gate_eps }) |v| a.add(v);
++    try cuda_pdl.launch(try ops.function("tf_glm_loop_gate"), .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &a);
+ }
+ 
+ test "GLM-5.4 config: each looped layer finds its indexed layer's picks, seven lists for the release" {
+diff --git a/zig/tests/cuda/glm_loop_tests.zig b/zig/tests/cuda/glm_loop_tests.zig
+index d4a61fedf..603e290a0 100644
+--- a/zig/tests/cuda/glm_loop_tests.zig
++++ b/zig/tests/cuda/glm_loop_tests.zig
+@@ -130,6 +130,60 @@ fn steps(gpu: Gpu, a: std.mem.Allocator, e: *glm.engine.Engine, refs: Refs, p: P
+     try pooled.within(1.25, try std.fmt.allocPrint(a, "{s}: the steps together", .{p.name})); // one row's near-tied picks average out
+ }
+ 
++/// The gate on rows from tiny to large against float64: a row near torch's epsilon shows which one the norm adds.
++fn gate(gpu: Gpu, a: std.mem.Allocator, e: *glm.engine.Engine) !void {
++    const D = e.c.hidden;
++    const sizes = [_]f32{ 1e-4, 1e-3, 0.05, 1, 40 };
++    var rng = std.Random.DefaultPrng.init(54);
++    const r = rng.random();
++    const half = struct {
++        fn of(v: f32) u16 {
++            return core.bf16_round.bits(v);
++        }
++        fn up(h: u16) f64 {
++            return @as(f32, @bitCast(@as(u32, h) << 16));
++        }
++    };
++    const x0 = try a.alloc(u16, sizes.len * D);
++    const x = try a.alloc(u16, sizes.len * D);
++    const w = try a.alloc(u16, D + 1);
++    for (x0, x, 0..) |*u, *v, i| {
++        u.* = half.of(sizes[i / D] * r.floatNorm(f32));
++        v.* = half.of(sizes[i / D] * r.floatNorm(f32));
++    }
++    for (w[0..D]) |*v| v.* = half.of(2 * r.floatNorm(f32) / @sqrt(@as(f32, @floatFromInt(D))));
++    w[D] = half.of(0.25);
++    var dx0 = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(x0));
++    defer dx0.free();
++    var dx = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(x));
++    defer dx.free();
++    var dw = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(w));
++    defer dw.free();
++    try glm.loop.gateRows(e.m.ops(), e.stream, dx0.ptr, dx.ptr, dw.ptr, D, sizes.len);
++    try e.stream.synchronize();
++    const got = try a.alloc(u16, x.len);
++    try dx.download(0, std.mem.sliceAsBytes(got));
++    for (sizes, 0..) |size, row| {
++        var squares: f64 = 0;
++        var dot: f64 = 0;
++        for (x0[row * D ..][0..D], w[0..D]) |u, v| {
++            squares += half.up(u) * half.up(u);
++            dot += half.up(u) * half.up(v);
++        }
++        const z = dot / @sqrt(squares / @as(f64, @floatFromInt(D)) + 0x1p-23) + half.up(w[D]);
++        const beta = 1 / (1 + @exp(-z));
++        for (0..D) |i| {
++            const u = half.up(x0[row * D + i]);
++            const v = half.up(x[row * D + i]);
++            const want = u + beta * (v - u);
++            // half a bf16 step of the rounding, and as much again for the fp32 sums at the inputs' size
++            const room = (@abs(want) + (@abs(u) + @abs(v)) * 0x1p-10) * 0x1p-7;
++            try check.expect(@abs(half.up(got[row * D + i]) - want) <= room, "gate at size {e}: value {d} is {e}, not {e}", .{ size, i, half.up(got[row * D + i]), want });
++        }
++    }
++    check.pass("gate: {d} rows from {e} to {e} within a bf16 step of float64", .{ sizes.len, sizes[0], sizes[sizes.len - 1] });
++}
++
+ /// `glm-loop-check <ckpt> <refs> <layers>`: a prompt after `layers` runs; with every layer, 140 steps too.
+ pub fn run(gpu: Gpu, checkpoint: []const u8, refs: []const u8, layers_text: []const u8) !void {
+     var arena = std.heap.ArenaAllocator.init(gpu.gpa);
+@@ -151,6 +205,7 @@ pub fn run(gpu: Gpu, checkpoint: []const u8, refs: []const u8, layers_text: []co
+     defer e.deinit();
+     const loop = e.c.loop;
+     try check.expect(loop.body > 0, "glm-loop-check takes a glm_loop checkpoint", .{});
++    try gate(gpu, a, e);
+     var fp32 = try core.Checkpoint.openModelPrefix(gpu.gpa, gpu.io, try std.fs.path.join(a, &.{ refs, "fp32" }), "");
+     defer core.checkpoint.cache.close(&fp32);
+     var bf16 = try core.Checkpoint.openModelPrefix(gpu.gpa, gpu.io, try std.fs.path.join(a, &.{ refs, "bf16" }), "");
+-- 
+2.53.0
+

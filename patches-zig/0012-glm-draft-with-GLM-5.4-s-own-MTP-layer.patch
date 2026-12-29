@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:37:36 +1100
+Subject: [PATCH] glm: draft with GLM-5.4's own MTP layer
+
+The EXL3 pack stores it packed: its projection and the head it shares
+with the model now run as stored. The fused expert kernels are off
+again, as they were slower here.
+---
+ zig/src/families/glm/cuda_engine.zig      |  5 +----
+ zig/src/families/glm/cuda_forward.zig     |  2 +-
+ zig/src/families/glm/cuda_loop.zig        |  5 +++--
+ zig/src/families/glm/cuda_mtp_load.zig    | 12 +++++++++---
+ zig/src/families/glm/cuda_mtp_shared.zig  |  3 +--
+ zig/src/families/glm/cuda_native_loop.zig |  6 ++----
+ zig/src/families/glm/cuda_tfq3.zig        |  8 +++++++-
+ zig/src/families/glm/cuda_tile.zig        |  4 ++--
+ zig/src/families/glm/cuda_weights.zig     |  6 +++---
+ 9 files changed, 29 insertions(+), 22 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 6036603f0..7a62552c3 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -185,10 +185,7 @@ pub const Engine = struct {
+         const block32 = if (is_tfq3 or exl3.isExl3(gpa, text) or @import("cuda_admit.zig").plain(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
+         var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3, if (is_tfq6) .{ .width = share.moeMost(&c), .dims = c.hidden } else null);
+         errdefer m.deinit();
+-        if (c.exl3_mul1) {
+-            m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
+-            try m.exl3.loadItemKernels(); // gate/up sums and down with its end, a program each: the same bits
+-        }
++        if (c.exl3_mul1) m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
+         const pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
+         const joint_experts = pair and o.settings.pair_experts;
+         var pieces = try fw.Pieces.init(d, o.settings.pieces, pair, o.settings.prefill_overlap and o.drafter and world == 2 and !c.dsa);
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index a614198d2..d6e3966c7 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -562,7 +562,7 @@ pub const Forward = struct {
+             try glue.rmsnorm(f.set(), f.stream, b.me, D, m.enorm, b.mcat, 2 * D, null, c.eps, n, D);
+             try glue.rmsnorm(f.set(), f.stream, b.hin, D, m.hnorm, b.mcat + D * 2, 2 * D, null, c.eps, n, D);
+             const projection_stamp = trace.span(f.stream, .mtp_projection);
+-            try b16.matmul(f.set(), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
++            try projection.matmul(f.set(), f.stream, m.eh, b.mcat, 2 * D, b.mx, b.kda.mm_part, n, D, 2 * D, false);
+             projection_stamp.end();
+             try glue.rmsnormBy(f.set(), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
+             const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+index 1ec92976a..40b23afa7 100644
+--- a/zig/src/families/glm/cuda_loop.zig
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -27,7 +27,7 @@ fn has(c: *const cfg.Config) bool {
+ pub fn refused(c: *const cfg.Config, layers: usize, o: anytype) !void {
+     if (!has(c)) return;
+     const s = &o.settings;
+-    if (s.pages or s.kv8 or s.solo or s.pair or s.graphs or s.kv_host != 0 or s.kv_split or o.mtp or o.drafter) return error.LoopSetting;
++    if (s.pages or s.kv8 or s.solo or s.pair or s.graphs or s.kv_host != 0 or s.kv_split or o.drafter) return error.LoopSetting;
+     if (s.dense_bits != 16 or s.head_bits != 16) return error.LoopSetting;
+     if (layers != c.layers and layers > c.loop.prelude + c.loop.body) return error.LoopCutShort; // a cut inside the coda
+ }
+@@ -303,8 +303,9 @@ test "GLM-5.4 config: each setting the loop does not carry is refused, weights p
+     try refused(&c, 78, &O{});
+     try refused(&c, 54, &O{});
+     try std.testing.expectError(error.LoopCutShort, refused(&c, 55, &O{}));
++    try refused(&c, 78, &O{ .mtp = true });
+     var each: [11]O = @splat(.{});
+-    each[0].mtp = true;
++    each[0].settings.kv_host = 2;
+     each[1].drafter = true;
+     each[2].settings.dense_bits = 4;
+     each[3].settings.head_bits = 8;
+diff --git a/zig/src/families/glm/cuda_mtp_load.zig b/zig/src/families/glm/cuda_mtp_load.zig
+index 5ecd844a9..fbb64afa1 100644
+--- a/zig/src/families/glm/cuda_mtp_load.zig
++++ b/zig/src/families/glm/cuda_mtp_load.zig
+@@ -6,6 +6,7 @@ const formats = @import("cuda_formats.zig");
+ const weights = @import("cuda_weights.zig");
+ const quant = @import("cuda_quant.zig");
+ const q4 = @import("cuda_q4.zig");
++const projection = @import("cuda_proj.zig");
+ 
+ const prefix = "model.language_model.";
+ 
+@@ -17,18 +18,23 @@ pub fn load(L: anytype, head_ck: *core.Checkpoint) !weights.Mtp {
+     const post_norm = try L.norm("layers.{d}.post_attention_layernorm.weight", .{i}, "layers.{d}.post_norm");
+     const layer_w: weights.Layer = .{ .index = i, .attn_hc = weights.none, .ffn_hc = weights.none, .in_norm = in_norm, .post_norm = post_norm, .mixer = .{ .mla = try L.dsa(i) }, .ffn = .{ .moe = try L.moeLayer(i) } };
+     L.ck.release();
+-    var out: [4]u64 = undefined;
+-    for (&out, [_][]const u8{ "enorm.weight", "hnorm.weight", "eh_proj.weight", "shared_head.norm.weight" }, [_][]const u8{ "enorm", "hnorm", "eh", "norm" }) |*p, name, what| {
++    var out: [3]u64 = undefined;
++    for (&out, [_][]const u8{ "enorm.weight", "hnorm.weight", "shared_head.norm.weight" }, [_][]const u8{ "enorm", "hnorm", "norm" }) |*p, name, what| {
+         try L.whole(try L.get("layers.{d}.{s}", .{ i, name }), .bf16);
+         p.* = try L.put("mtp.{s}", .{what});
+     }
+-    return .{ .enorm = out[0], .hnorm = out[1], .eh = out[2], .norm = out[3], .layer = layer_w, .draft = try draft(L, head_ck) };
++    const eh: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try @import("cuda_mul1_load.zig").single(L, "layers.{d}.eh_proj", .{i}, 2 * @as(usize, c.hidden), c.hidden) } else bf16: {
++        try L.whole(try L.get("layers.{d}.eh_proj.weight", .{i}), .bf16);
++        break :bf16 .{ .bf16 = try L.put("mtp.eh", .{}) };
++    };
++    return .{ .enorm = out[0], .hnorm = out[1], .eh = eh, .norm = out[2], .layer = layer_w, .draft = try draft(L, head_ck) };
+ }
+ 
+ /// The draft head's temporary quantizer inputs stay owned until packing completes or its stream drains on error.
+ pub fn draft(L: anytype, head_ck: *core.Checkpoint) !@import("cuda_tfq3.zig").DraftHead {
+     if (L.w.head == .tfq3) return .{ .tfq3 = L.w.head.tfq3 };
+     if (L.w.head == .tfq5) return .{ .tfq5 = L.w.head.tfq5 };
++    if (L.w.head == .exl3) return .{ .exl3 = L.w.head.exl3 }; // stored packed: drafts read it as it is
+     const c = &L.w.config;
+     // the draft head: quantize4 of the head's bf16 rows (an MXFP8 head's widened exactly), then make_q4's tiling
+     const qk = L.tools.quant orelse return error.NoQuantizer;
+diff --git a/zig/src/families/glm/cuda_mtp_shared.zig b/zig/src/families/glm/cuda_mtp_shared.zig
+index 6de9a110f..1bde6e577 100644
+--- a/zig/src/families/glm/cuda_mtp_shared.zig
++++ b/zig/src/families/glm/cuda_mtp_shared.zig
+@@ -4,7 +4,6 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const fw = @import("cuda_forward.zig");
+ const glue = @import("cuda_glue.zig");
+-const b16 = @import("cuda_b16.zig");
+ const latent = @import("cuda_latent.zig");
+ const dsa_block = @import("cuda_dsa_block.zig");
+ const engine = @import("cuda_engine.zig");
+@@ -56,7 +55,7 @@ pub fn mtpMode(f: *const fw.Forward, ids: []const i32, hidden: []const u64, prop
+         }
+         try glue.rmsnorm(f.set(), f.stream, b.me, D, m.enorm, b.mcat, 2 * D, null, c.eps, n, D);
+         try glue.rmsnorm(f.set(), f.stream, b.hin, D, m.hnorm, b.mcat + D * 2, 2 * D, null, c.eps, n, D);
+-        try b16.matmul(f.set(), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
++        try @import("cuda_proj.zig").matmul(f.set(), f.stream, m.eh, b.mcat, 2 * D, b.mx, b.kda.mm_part, n, D, 2 * D, false);
+         try glue.rmsnormBy(f.set(), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
+         const a = m.layer.mixer.mla;
+         var sparse_any = false;
+diff --git a/zig/src/families/glm/cuda_native_loop.zig b/zig/src/families/glm/cuda_native_loop.zig
+index 8f0b0763f..9da79c775 100644
+--- a/zig/src/families/glm/cuda_native_loop.zig
++++ b/zig/src/families/glm/cuda_native_loop.zig
+@@ -55,10 +55,8 @@ const defaults = [_][2][:0]const u8{
+     .{ "TF_GLM_MULTI_FILL", "0" }, // a pass over two prompts has one stream's second keys
+ };
+ 
+-/// Every rank's open: no drafts, a window a stream, and prompts one at a time.
++/// Every rank's open: a window a stream, and prompts one at a time.
+ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
+     for (defaults) |d| _ = env.setenv(d[0], d[1], 0);
+-    var plain = o;
+-    plain.drafts = false;
+-    return native.open(gpa, io, ctx, dir, kernels, plain);
++    return native.open(gpa, io, ctx, dir, kernels, o);
+ }
+diff --git a/zig/src/families/glm/cuda_tfq3.zig b/zig/src/families/glm/cuda_tfq3.zig
+index bc41efe66..fdcd9913a 100644
+--- a/zig/src/families/glm/cuda_tfq3.zig
++++ b/zig/src/families/glm/cuda_tfq3.zig
+@@ -34,6 +34,7 @@ pub const DraftHead = union(enum) {
+     tfq3: cuda.tfq3.DenseWeight,
+     tfq5: cuda.tfq5.DenseWeight,
+     bf16: struct { w: u64, n: usize, k: usize },
++    exl3: cuda.exl3.Weight, // the stored head itself
+ 
+     pub fn outputs(h: DraftHead) usize {
+         return switch (h) {
+@@ -41,6 +42,7 @@ pub const DraftHead = union(enum) {
+             .tfq3 => |w| w.n,
+             .tfq5 => |w| w.n,
+             .bf16 => |b| b.n,
++            .exl3 => |w| w.n,
+         };
+     }
+ 
+@@ -64,6 +66,10 @@ pub const DraftHead = union(enum) {
+             .bf16 => |b| {
+                 try b16.matmul(set, stream, x, b.k, b.w, out, 0, rows, b.n, b.k, false);
+             },
++            .exl3 => |w| {
++                const r = set.mul1 orelse return error.FormatNotLoaded;
++                try r.run(stream, w, x, w.k, out, w.n, rows, false, false);
++            },
+         }
+     }
+ };
+@@ -555,7 +561,7 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, st
+         const hnorm = try uploadBuf(&w, d, (try ck.get(try std.fmt.bufPrint(&b[0], "{s}layers.{d}.hnorm.weight", .{ pfx, mi }))).bytes);
+         const eh = try stackDequant(&w, d, &ck, &.{try std.fmt.bufPrint(&b[0], "{s}layers.{d}.eh_proj", .{ pfx, mi })}, &.{c.hidden}, 2 * c.hidden);
+         const mnorm = try uploadBuf(&w, d, (try ck.get(try std.fmt.bufPrint(&b[0], "{s}layers.{d}.shared_head.norm.weight", .{ pfx, mi }))).bytes);
+-        w.mtp = .{ .enorm = enorm, .hnorm = hnorm, .eh = eh, .norm = mnorm, .layer = m_layer, .draft = draft_head };
++        w.mtp = .{ .enorm = enorm, .hnorm = hnorm, .eh = .{ .bf16 = eh }, .norm = mnorm, .layer = m_layer, .draft = draft_head };
+     }
+     try stream.synchronize();
+     return w;
+diff --git a/zig/src/families/glm/cuda_tile.zig b/zig/src/families/glm/cuda_tile.zig
+index 2dac6a4b5..06c01d07e 100644
+--- a/zig/src/families/glm/cuda_tile.zig
++++ b/zig/src/families/glm/cuda_tile.zig
+@@ -140,7 +140,7 @@ fn linears(w: *Weights, list: *std.ArrayList(Lin)) !void {
+     for (w.layers) |*l| try layerLinears(w.gpa, l, list);
+     if (w.mtp) |*m| {
+         try layerLinears(w.gpa, &m.layer, list);
+-        try add(list, w.gpa, &m.eh, w.config.hidden, 2 * w.config.hidden);
++        if (m.eh == .bf16) try add(list, w.gpa, &m.eh.bf16, w.config.hidden, 2 * w.config.hidden);
+     }
+     try addProj(list, w.gpa, &w.head, w.share.vocab.len(), w.config.hidden);
+ }
+@@ -275,7 +275,7 @@ test "syncDraftHead updates standalone BF16 draft_head when MTP weights are omit
+     syncDraftHead(&w);
+     try std.testing.expectEqual(@as(u64, 0x2000), w.draftHead().?.bf16.w);
+     w.draft_head = null;
+-    w.mtp = .{ .enorm = 0, .hnorm = 0, .eh = 0, .norm = 0, .layer = undefined, .draft = .{ .bf16 = .{ .w = 0x1000, .n = 77440, .k = 4096 } } };
++    w.mtp = .{ .enorm = 0, .hnorm = 0, .eh = .{ .bf16 = 0 }, .norm = 0, .layer = undefined, .draft = .{ .bf16 = .{ .w = 0x1000, .n = 77440, .k = 4096 } } };
+     w.head = .{ .bf16 = 0x3000 };
+     syncDraftHead(&w);
+     try std.testing.expectEqual(@as(u64, 0x3000), w.mtp.?.draft.bf16.w);
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index a2e9b42c8..c5dae71f9 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -37,7 +37,7 @@ pub const Layer = struct { index: u32, attn_hc: Hc, ffn_hc: Hc, in_norm: glue.No
+ pub const MtpLoad = enum { none, draft_only, full };
+ 
+ /// The MTP head (weights.MTPW): norms, eh_proj, a DSA + MoE layer (NVFP4 experts), shared_head.norm, draft head.
+-pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer, draft: @import("cuda_tfq3.zig").DraftHead };
++pub const Mtp = struct { enorm: u64, hnorm: u64, eh: projection.Proj, norm: u64, layer: Layer, draft: @import("cuda_tfq3.zig").DraftHead };
+ 
+ /// The kernels a load runs: affine4_pack's tf_pack_dense, the FP8 lane, and the MTP head's quantizers and 4-bit tiling.
+ pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null, mul1: ?*@import("cuda_mul1.zig").Runtime = null };
+@@ -488,7 +488,7 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, mtp_load: MtpLoad) !Weights {
+     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, mtp_load);
+     if (c.exl3_mul1 and !c.dsa and share.world != 1) return error.Mul1NeedsSingleRank; // KDA's fused qkv is not cut
+-    if (c.exl3_mul1 and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
++    if (c.exl3_mul1 and !c.dsa and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
+     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
+     errdefer w.deinit();
+     const prefix = prefixOf(&c);
+@@ -538,7 +538,7 @@ test "Weights.draftHead serves standalone draft_head without loading MTP layer w
+     w.draft_head = .{ .bf16 = .{ .w = 0x1000, .n = 77440, .k = 4096 } };
+     try std.testing.expectEqual(@as(usize, 77440), w.draftHead().?.outputs());
+     w.draft_head = null;
+-    w.mtp = .{ .enorm = 0, .hnorm = 0, .eh = 0, .norm = 0, .layer = undefined, .draft = .{ .bf16 = .{ .w = 0x2000, .n = 154880, .k = 4096 } } };
++    w.mtp = .{ .enorm = 0, .hnorm = 0, .eh = .{ .bf16 = 0 }, .norm = 0, .layer = undefined, .draft = .{ .bf16 = .{ .w = 0x2000, .n = 154880, .k = 4096 } } };
+     try std.testing.expectEqual(@as(usize, 154880), w.draftHead().?.outputs());
+ }
+ 
+-- 
+2.53.0
+

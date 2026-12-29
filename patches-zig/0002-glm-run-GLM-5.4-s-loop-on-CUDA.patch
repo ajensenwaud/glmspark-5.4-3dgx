@@ -1,0 +1,817 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:55:41 +1100
+Subject: [PATCH] glm: run GLM-5.4's loop on CUDA
+
+The middle layers run a second time. That cycle reads the keys the first
+one picked and its own keys of the last 128 tokens, then each cycle's
+result is blended with its input. Checked layer by layer and over 140
+decode steps against the transformers model. Serving is still refused.
+Refs #11549
+---
+ zig/kernels/cuda/glm_loop.cuh              |  46 ++++
+ zig/kernels/cuda/glm_ops.cu                |   1 +
+ zig/src/families/glm/cuda.zig              |   2 +
+ zig/src/families/glm/cuda_dsa_block.zig    |   4 +-
+ zig/src/families/glm/cuda_engine.zig       |   3 +-
+ zig/src/families/glm/cuda_forward.zig      |   8 +-
+ zig/src/families/glm/cuda_loop.zig         | 246 +++++++++++++++++++++
+ zig/src/families/glm/cuda_state.zig        |  44 +---
+ zig/src/families/glm/cuda_state_shapes.zig |  36 +++
+ zig/src/families/glm/cuda_weights.zig      |   2 +
+ zig/tests/cuda/glm_loop_tests.zig          | 141 +++++++++---
+ 11 files changed, 464 insertions(+), 69 deletions(-)
+ create mode 100644 zig/kernels/cuda/glm_loop.cuh
+ create mode 100644 zig/src/families/glm/cuda_loop.zig
+ create mode 100644 zig/src/families/glm/cuda_state_shapes.zig
+
+diff --git a/zig/kernels/cuda/glm_loop.cuh b/zig/kernels/cuda/glm_loop.cuh
+new file mode 100644
+index 000000000..5c186a25e
+--- /dev/null
++++ b/zig/kernels/cuda/glm_loop.cuh
+@@ -0,0 +1,46 @@
++// GLM-5.4's loop: the key list of a layer's second cycle, and the gate that blends each cycle's rows with its input.
++#pragma once
++
++#include "common/reduce.cuh"
++#include "glm_pdl.cuh"
++
++// A block a row at q: the first cycle's keys (picks, else all q + 1), then its newest `window` own, p at row p + shift.
++extern "C" __global__ void tf_glm_loop_tokens(const int* __restrict__ picks, const int* __restrict__ picked, int w,
++                                              const int* pos, long long shift, int window, int* __restrict__ tokens,
++                                              int* __restrict__ counts) {
++    glm_pdl::enter();
++    const int r = blockIdx.x, q = *pos + r;
++    const int kept = picked ? picked[r] : 0, first = kept ? kept : q + 1, own = q + 1 < window ? q + 1 : window;
++    int* row = tokens + static_cast<long long>(r) * (w + window);
++    if (first > w) {  // a row past the list with no picks: the caller's error, never written past
++        if (threadIdx.x == 0) counts[r] = 0;
++        return;
++    }
++    for (int i = threadIdx.x; i < first; i += blockDim.x) row[i] = kept ? picks[static_cast<long long>(r) * w + i] : i;
++    for (int i = threadIdx.x; i < own; i += blockDim.x) row[first + i] = static_cast<int>(q - own + 1 + i + shift);
++    if (threadIdx.x == 0) counts[r] = first + own;
++}
++
++// A block a row, 256 threads: x0 + sigmoid(rmsnorm(x0) . w + bias) (h - x0) into h, summed in fp32 and rounded once.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_loop_gate(const __nv_bfloat16* __restrict__ x0, __nv_bfloat16* __restrict__ h,
++                     const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ bias, int d, float eps) {
++    glm_pdl::enter();
++    __shared__ float scratch[8];
++    const __nv_bfloat16* x = x0 + static_cast<long long>(blockIdx.x) * d;
++    __nv_bfloat16* y = h + static_cast<long long>(blockIdx.x) * d;
++    float squares = 0.0f, dot = 0.0f;
++    for (int i = threadIdx.x; i < d; i += 256) {
++        const float v = __bfloat162float(x[i]);
++        squares = __fmaf_rn(v, v, squares);
++        dot = __fmaf_rn(v, __bfloat162float(w[i]), dot);
++    }
++    squares = tf_common::block_sum_tree(squares, scratch, 8);
++    dot = tf_common::block_sum_tree(dot, scratch, 8);
++    const float z = dot / sqrtf(squares / static_cast<float>(d) + eps) + __bfloat162float(*bias);
++    const float beta = 1.0f / (1.0f + expf(-z));
++    for (int i = threadIdx.x; i < d; i += 256) {
++        const float v = __bfloat162float(x[i]);
++        y[i] = __float2bfloat16_rn(__fmaf_rn(beta, __bfloat162float(y[i]) - v, v));
++    }
++}
+diff --git a/zig/kernels/cuda/glm_ops.cu b/zig/kernels/cuda/glm_ops.cu
+index bf4d92ef9..b7c18d630 100644
+--- a/zig/kernels/cuda/glm_ops.cu
++++ b/zig/kernels/cuda/glm_ops.cu
+@@ -2,6 +2,7 @@
+ 
+ #include <cuda_bf16.h>
+ #include <stdint.h>
++#include "glm_loop.cuh"
+ #include "glm_pdl.cuh"
+ 
+ constexpr long long PAGE = 512;  // rows a KV page holds
+diff --git a/zig/src/families/glm/cuda.zig b/zig/src/families/glm/cuda.zig
+index 95fb5b9fc..abae6f92e 100644
+--- a/zig/src/families/glm/cuda.zig
++++ b/zig/src/families/glm/cuda.zig
+@@ -29,6 +29,7 @@ pub const forward = @import("cuda_forward.zig");
+ pub const relay = @import("cuda_relay.zig");
+ pub const config = @import("config.zig");
+ pub const config_dsa = @import("config_dsa.zig");
++pub const loop = @import("cuda_loop.zig");
+ pub const config_loop = @import("config_loop.zig"); // GLM-5.4 (glm_loop): config, plan and MLA; unserved
+ pub const loop_plan = @import("cuda_loop_plan.zig");
+ pub const loop_mla = @import("cuda_loop_mla.zig");
+@@ -78,6 +79,7 @@ test {
+     _ = @import("cuda_tile.zig");
+     _ = @import("config_dsa.zig");
+     _ = config_loop;
++    _ = loop;
+     _ = loop_plan;
+     _ = loop_mla;
+     _ = loop_kernels;
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index 9c2a60ddd..ab8a96de1 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -410,7 +410,7 @@ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r
+ }
+ 
+ /// The latent rows into the cache at pos; a roped row's key columns roped first (k_pe from dp, at pos + r).
+-fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, t: latent.Table, pos: u64, rows: usize) !void {
++pub fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, t: latent.Table, pos: u64, rows: usize) !void {
+     if (l.rope != 0) {
+         const kpe: latent.RopeRows = .{ .x = s.dp + (l.q_lora + l.lw) * 2, .x_row = l.q_lora + l.row(), .x_head = 0, .out = s.lat + l.lw * 2, .o_row = l.row(), .o_head = 0 };
+         try latent.rope(set, stream, kpe, rows, 1, pos, l.rope_inv);
+@@ -419,7 +419,7 @@ fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
+ }
+ 
+ /// A roped row's queries: each head's rope dims of q (past qk) roped at pos + r into qa past the latent.
+-fn ropeQueries(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, pos: u64) !void {
++pub fn ropeQueries(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, pos: u64) !void {
+     if (l.rope == 0) return;
+     const q: latent.RopeRows = .{ .x = s.q + l.qk * 2, .x_row = l.heads * l.qHead(), .x_head = l.qHead(), .out = s.qa + l.lw * 2, .o_row = l.heads * l.row(), .o_head = l.row() };
+     try latent.rope(set, stream, q, rows, l.heads, pos, l.rope_inv);
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index a7a8a8d48..7a62552c3 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -193,7 +193,7 @@ pub const Engine = struct {
+         if (o.settings.layers > c.layers) return error.BadLayers;
+         const layers = try a.alloc(u32, if (o.settings.layers > 0) o.settings.layers else c.layers);
+         for (layers, 0..) |*l, i| l.* = @intCast(i);
+-        if (c.loop.body > 0 and layers.len > c.loop.prelude + c.loop.body) return error.LoopNotServed; // its second cycle
++        try @import("cuda_loop.zig").refused(&c, layers.len, &o);
+         e.* = .{ .gpa = gpa, .io = io, .heat_gate = .{ .bands = o.settings.heat, .root = @import("cuda_engine_prof.zig").heatRoot() }, .shared_buf = undefined, .d = d, .c = c, .share = share, .spans = spans, .lib = lib, .comm = comm, .group = null, .mesh = place, .backend = backend, .collective = backend.collective(), .checkpoint_digest = checkpoint_digest, .settings = o.settings, .m = m, .stream = stream, .pieces = pieces, .w = undefined, .capacity = o.capacity, .bp = undefined, .bd = undefined, .pairs = undefined, .smp = undefined, .prompt_out = undefined, .mtp = o.mtp and (c.mtp > 0 or o.drafter), .has_drafter = o.drafter, .graphs = if (o.settings.graphs) .{} else null, .snap_drafter = @import("cuda_drafter_snap.zig").enabled(rank, world, @import("cuda_env.zig").requestStarts()) };
+         // The engine copy owns mutable mul1 scratch before weights.load can reserve or grow it.
+         m.mul1 = null;
+@@ -572,6 +572,7 @@ test "resident slots: teardown after snaps deinit frees slots without touching f
+         st.cur = &.{};
+         st.caches = &.{};
+         st.rings = &.{};
++        st.loop = null;
+         const q = try t.allocator.create(Seq);
+         q.* = .{ .st = st };
+         try e.seqs.append(t.allocator, q);
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 6181c0b01..a614198d2 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -241,7 +241,7 @@ pub const Forward = struct {
+         try glue.hcPre(f.set(), f.stream, b.x, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+     }
+ 
+-    fn post(f: *const Forward, r: Rank, rows: usize) !void {
++    pub fn post(f: *const Forward, r: Rank, rows: usize) !void {
+         const stamp = prof_mod.span(f.prof, f.stream, .glue);
+         defer stamp.end();
+         const c = &r.w.config;
+@@ -280,7 +280,7 @@ pub const Forward = struct {
+     }
+ 
+     /// A prompt chunk's indexer rows split across the ranks (index_split) over NCCL; in-process ranks pick every row.
+-    fn indexSplit(f: *const Forward, r: Rank) ?sparse.Split {
++    pub fn indexSplit(f: *const Forward, r: Rank) ?sparse.Split {
+         if (!f.index_split or !r.b.prefill) return null;
+         return switch (f.exchange) {
+             .local => null,
+@@ -443,7 +443,7 @@ pub const Forward = struct {
+         embed_stamp.end();
+         if (f.prof) |p| p.mark(f.stream, .embed);
+         var cut: [max_pieces][2]usize = undefined;
+-        const pieces = if (f.pieces) |p| (if (f.ranks[0].b.prefill) ranges(R, p.count, &cut) else 0) else 0;
++        const pieces = if (c.loop.body > 0) 0 else if (f.pieces) |p| (if (f.ranks[0].b.prefill) ranges(R, p.count, &cut) else 0) else 0;
+         // overlap.Overlap.begin: pieced with two pieces or more, and split takes a chunk of one piece too
+         var taps_finished = false;
+         if (pieces > 1 or (pieces == 1 and f.splits(R))) {
+@@ -455,7 +455,7 @@ pub const Forward = struct {
+                     taps_finished = true;
+                 } else try f.shareTaps(f.stream, t, cut[0..pieces]);
+             }
+-        } else try f.whole(R);
++        } else if (c.loop.body > 0) try @import("cuda_loop.zig").whole(f, R) else try f.whole(R);
+         if (!taps_finished) try f.finish(R, head);
+         if (f.prof) |p| p.mark(f.stream, .head);
+     }
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+new file mode 100644
+index 000000000..4b53a5fb0
+--- /dev/null
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -0,0 +1,246 @@
++//! GLM-5.4's loop on CUDA: its middle layers run twice, the second cycle on the first's keys plus a window of its own.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const cuda_pdl = @import("cuda_pdl.zig");
++const cfg = @import("config.zig");
++const dsa_block = @import("cuda_dsa_block.zig");
++const fw = @import("cuda_forward.zig");
++const glue = @import("cuda_glue.zig");
++const latent = @import("cuda_latent.zig");
++const weights = @import("cuda_weights.zig");
++
++/// Rows each second key set holds: a prompt chunk's, the window before it and a verify window's rollback, and room.
++pub const key_rows = 2560;
++/// The rows before a pass a rebase keeps: the window its first row reads, and a verify window's rolled back rows.
++const keep_rows = 128 + fw.window_rows;
++/// torch.nn.functional.rms_norm's default epsilon on a bf16 tensor, which the gate's norm takes.
++const gate_eps: f32 = 0.0078125;
++
++fn has(c: *const cfg.Config) bool {
++    return c.loop.body > 0;
++}
++
++/// The settings whose paths do not carry the second key set yet, refused before anything loads.
++pub fn refused(c: *const cfg.Config, layers: usize, o: anytype) !void {
++    if (!has(c)) return;
++    const s = &o.settings;
++    if (s.pages or s.kv8 or s.solo or s.pair or s.graphs or s.kv_host != 0 or s.kv_split or o.mtp or o.drafter) return error.LoopSetting;
++    if (layers != c.layers and layers > c.loop.prelude + c.loop.body) return error.LoopCutShort; // a cut inside the coda
++}
++
++/// The two cycles' gates, each uploaded as [hidden weights | bias] bf16; zeros without a loop.
++pub fn loadGates(L: anytype, io: std.Io, dir: []const u8) !void {
++    const c = &L.w.config;
++    if (!has(c)) return;
++    var ck = try core.Checkpoint.openModelPrefix(L.gpa, io, dir, "loop_region_gate_1_");
++    defer core.checkpoint.cache.close(&ck);
++    for (&L.w.loop_gates, 0..) |*g, i| {
++        var name: [40]u8 = undefined;
++        const w = try ck.get(try std.fmt.bufPrint(&name, "loop_region_gate_1_{d}.weight", .{i}));
++        if (w.numel() != c.hidden) return error.UnexpectedTensor;
++        try L.whole(w, .bf16);
++        const b = try ck.get(try std.fmt.bufPrint(&name, "loop_region_gate_1_{d}.bias", .{i}));
++        if (b.numel() != 1) return error.UnexpectedTensor;
++        try L.whole(b, .bf16);
++        g.* = try L.put("loop_gate.{d}", .{i});
++    }
++}
++
++/// A sequence's second key sets, one a looped layer: rows [base, base + key_rows) of each.
++pub const Keys = struct {
++    buf: cuda.DeviceBuffer,
++    row: usize,
++    base: usize = 0,
++    end: usize = 0, // rows written: a pass starts at or before it
++
++    fn stride(row: usize) usize {
++        return (key_rows + 1) * row; // a spare row, to start a whole number of rows from the layer's first cache
++    }
++
++    pub fn init(d: *const cuda.Driver, c: *const cfg.Config) !?Keys {
++        if (!has(c)) return null;
++        const row = c.latentRow() * 2;
++        return .{ .buf = try cuda.DeviceBuffer.alloc(d, c.loop.body * stride(row)), .row = row };
++    }
++
++    /// Bytes from `lc` to `p`: the driver may place either first.
++    fn apart(p: u64, lc: u64) !i64 {
++        return (std.math.cast(i64, p) orelse return error.LoopKeysTooFar) - (std.math.cast(i64, lc) orelse return error.LoopKeysTooFar);
++    }
++
++    /// Looped layer `i`'s set, a whole number of rows from `lc`, so one token list reaches both.
++    fn at(k: *const Keys, i: usize, lc: u64) !u64 {
++        const p = k.buf.ptr + i * stride(k.row);
++        const past = @mod(try apart(p, lc), @as(i64, @intCast(k.row)));
++        const set = if (past == 0) p else p + (k.row - @as(u64, @intCast(past)));
++        const rows = @divExact(try apart(set, lc), @as(i64, @intCast(k.row)));
++        if (@abs(rows) > std.math.maxInt(i32) - key_rows) return error.LoopKeysTooFar; // a list's entries are i32
++        return set;
++    }
++
++    /// Room for `rows` rows at `pos`; when they run past the end, the rows a pass still reads move to the front.
++    fn ready(k: *Keys, stream: cuda.Stream, caches: []const dsa_block.Caches, pos: usize, rows: usize) !void {
++        if (pos == 0) {
++            k.base = 0;
++            k.end = 0;
++        }
++        if (pos > k.end or pos < k.base or (k.base > 0 and pos - k.base < 127)) return error.LoopKeysMissing;
++        if (rows > key_rows - keep_rows) return error.BadWindow;
++        if (pos + rows > k.base + key_rows) {
++            const nb = pos - keep_rows; // past key_rows, so past keep_rows
++            const d = k.buf.d;
++            for (caches, 0..) |c, i| {
++                const p = try k.at(i, c.lc);
++                try d.check(d.api.cuMemcpyDtoDAsync_v2(p, p + (nb - k.base) * k.row, keep_rows * k.row, stream.handle), "cuMemcpyDtoDAsync");
++            }
++            k.base = nb;
++        }
++        k.end = pos + rows;
++    }
++};
++
++/// The loop's scratch beside a Buffers: each indexed looped layer's picks until the second cycle, a cycle's input rows.
++pub const Scratch = struct {
++    buf: cuda.DeviceBuffer,
++    picks: u64, // i32 [indexed looped layers][rows][index_topk]
++    picked: u64, // i32 [indexed looped layers][rows]
++    input: u64, // bf16 [rows][hidden]
++    rows: usize,
++
++    pub fn init(d: *const cuda.Driver, c: *const cfg.Config, rows: usize) !?Scratch {
++        if (!has(c)) return null;
++        const n = group(c, c.loop.prelude + c.loop.body - 1) + 1;
++        const bytes = n * rows * c.keyWidth() * 4;
++        const buf = try cuda.DeviceBuffer.alloc(d, bytes + n * rows * 4 + rows * c.hidden * 2);
++        return .{ .buf = buf, .picks = buf.ptr, .picked = buf.ptr + bytes, .input = buf.ptr + bytes + n * rows * 4, .rows = rows };
++    }
++
++    /// `s` with its token lists at looped layer `j`'s own place, where its second cycle finds them.
++    pub fn lists(x: *const Scratch, c: *const cfg.Config, s: dsa_block.Scratch, j: u32) dsa_block.Scratch {
++        var out = s;
++        out.tokens = x.picks + group(c, j) * x.rows * c.keyWidth() * 4;
++        out.counts = x.picked + group(c, j) * x.rows * 4;
++        return out;
++    }
++};
++
++/// Looped layer `j`'s place among the looped layers that pick for themselves: its indexed layer's.
++fn group(c: *const cfg.Config, j: u32) usize {
++    var n: usize = 0;
++    for (c.loop.prelude + 1..j + 1) |i| n += @intFromBool(!c.shared.isSet(i));
++    return n;
++}
++
++/// The unpieced walk over the layer runs, each site as Forward.whole's; GLM-5.3's walks stay as they are.
++pub fn whole(f: *const fw.Forward, R: usize) !void {
++    const c = &f.ranks[0].w.config;
++    const loop = c.loop;
++    const layers: u32 = @intCast(f.ranks[0].w.layers.len);
++    const runs = if (layers == c.layers) loop.runs() else layers;
++    for (f.ranks) |r| {
++        if (r.segs.len > 0) return error.LoopSetting;
++        try r.st.loop.?.ready(f.stream, r.st.caches[@min(loop.prelude, layers)..@min(loop.prelude + loop.body, layers)], r.st.pos, R);
++    }
++    for (0..runs) |i| {
++        const run: u32 = @intCast(i);
++        const j = loop.layerOf(run);
++        const looped = run >= loop.prelude and run < loop.prelude + loop.body * loop.cycles;
++        const cycle = if (looped) (run - loop.prelude) / loop.body else 0;
++        if (looped and j == loop.prelude) for (f.ranks) |r|
++            try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(r.b.loop.?.input, r.b.x, R * c.hidden * 2, f.stream.handle), "cuMemcpyDtoDAsync");
++        for (f.ranks) |r| {
++            const l = r.w.layers[j];
++            try f.pre(r, l.attn_hc, l.in_norm, R);
++            const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r) };
++            const s = if (looped) r.b.loop.?.lists(c, r.b.dsa, j) else r.b.dsa;
++            const a = l.mixer.mla;
++            if (cycle == 0) {
++                const nch = @min(latent.chunksFor(r.st.pos + R), r.b.nch);
++                try dsa_block.body(k, f.stream, a, r.st.caches[j], s, r.b.normed, c.hidden, R, r.st.pos_dev, r.st.pos, nch, r.b.part_rows);
++            } else try second(k, f.stream, a, r, j, R);
++            try dsa_block.fill(f.set(), f.stream, a, r.b.dsa, 0, R, fw.Forward.slot(r, R));
++        }
++        try resolve(f, R);
++        for (f.ranks) |r| {
++            const l = r.w.layers[j];
++            try f.pre(r, l.ffn_hc, l.post_norm, R);
++            try f.ffn(r, l, R, fw.Forward.slot(r, R));
++        }
++        try resolve(f, R);
++        if (looped and j + 1 == loop.prelude + loop.body) if (layers == c.layers) for (f.ranks) |r|
++            try gate(f, r, cycle, R);
++    }
++    for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
++}
++
++fn resolve(f: *const fw.Forward, R: usize) !void {
++    if (!try @import("cuda_boundary.zig").resolvePost(f, R)) for (f.ranks) |r| try f.post(r, R);
++}
++
++/// The attention of a looped layer's second cycle up to its out_proj.
++fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: fw.Rank, j: u32, rows: usize) !void {
++    const c = &r.w.config;
++    const st = r.st;
++    const s = r.b.dsa;
++    var l = layer;
++    l.index.own = false; // it reads the first cycle's picks, and keeps no index keys
++    try dsa_block.prepareKernels(k, stream, l, s, r.b.normed, c.hidden, rows, false);
++    const first = st.caches[j].lc;
++    const keys = &st.loop.?;
++    const set = try keys.at(j - c.loop.prelude, first);
++    const own: dsa_block.Caches = .{ .lc = set -% keys.base * keys.row, .ik = 0, .ig = 0, .pk = 0, .pk_rows = 0 };
++    try dsa_block.writeLatent(k.set, stream, l, own, s, .{}, st.pos_dev, rows);
++    try dsa_block.ropeQueries(k.set, stream, l, s, rows, st.pos_dev);
++    try keyLists(k, stream, r, j, rows);
++    try latent.sparseAttentionFormat(k.set, stream, s.qa, first, 0, .{}, s.tokens, s.counts, c.keyWidth() + c.loop.window, s.partials, s.ol, rows, l.heads, l.row(), l.scale());
++    try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
++}
++
++/// Looped layer `j`'s second cycle's key lists for the pass's rows into the scratch's token lists (tf_glm_loop_tokens).
++pub fn keyLists(k: dsa_block.Kernels, stream: cuda.Stream, r: fw.Rank, j: u32, rows: usize) !void {
++    const c = &r.w.config;
++    const st = r.st;
++    const s = r.b.dsa;
++    const picked = r.b.loop.?.lists(c, s, j);
++    const first = st.caches[j].lc;
++    const keys = &st.loop.?;
++    const set = try keys.at(j - c.loop.prelude, first);
++    const w = c.keyWidth();
++    // without a chosen list the first cycle attended every key
++    const chosen = dsa_block.sparseRows(r.w.layers[j].mixer.mla, st.pos, rows);
++    const shift = @divExact(try Keys.apart(set, first), @as(i64, @intCast(keys.row))) - @as(i64, @intCast(keys.base));
++    var a: cuda.Args = .{};
++    inline for (.{ if (chosen) picked.tokens else 0, if (chosen) picked.counts else 0, @as(c_int, @intCast(w)), st.pos_dev, @as(c_longlong, shift), @as(c_int, @intCast(c.loop.window)), s.tokens, s.counts }) |v| a.add(v);
++    try cuda_pdl.launch(try k.ops.function("tf_glm_loop_tokens"), .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 128 } }, stream, &a);
++}
++
++/// A cycle's end: its rows blended with the rows it started from (tf_glm_loop_gate).
++fn gate(f: *const fw.Forward, r: fw.Rank, cycle: u32, rows: usize) !void {
++    const c = &r.w.config;
++    const g = r.w.loop_gates[cycle];
++    if (g == 0) return error.NoLoopGates;
++    var a: cuda.Args = .{};
++    inline for (.{ r.b.loop.?.input, r.b.x, g, g + c.hidden * 2, @as(c_int, @intCast(c.hidden)), gate_eps }) |v| a.add(v);
++    try cuda_pdl.launch(try f.m.ops().function("tf_glm_loop_gate"), .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, f.stream, &a);
++}
++
++test "GLM-5.4 config: each looped layer finds its indexed layer's picks, seven lists for the release" {
++    var c: cfg.Config = .{ .layers = 78, .loop = .{ .prelude = 26, .body = 28, .coda = 24 } };
++    for (0..78) |i| if (i > 2 and (i < 6 or (i - 6) % 4 != 0)) c.shared.set(i);
++    try std.testing.expectEqual(@as(usize, 0), group(&c, 26));
++    try std.testing.expectEqual(@as(usize, 0), group(&c, 29));
++    try std.testing.expectEqual(@as(usize, 1), group(&c, 30));
++    try std.testing.expectEqual(@as(usize, 6), group(&c, 53));
++}
++
++test "GLM-5.4 config: a second key set lies whole rows from its first cache, either side, and inside its own bytes" {
++    const row = 1152;
++    const k: Keys = .{ .buf = .{ .ptr = 0x7000000, .len = 28 * Keys.stride(row), .d = undefined }, .row = row };
++    for ([_]u64{ 0x100, 0x500100, 0x6ffff00, 0x8000000, 0x9000100 }) |lc| for (0..28) |i| {
++        const p = try k.at(i, lc);
++        try std.testing.expectEqual(@as(i64, 0), @rem(try Keys.apart(p, lc), row));
++        try std.testing.expect(p >= k.buf.ptr + i * Keys.stride(row) and p + key_rows * row <= k.buf.ptr + (i + 1) * Keys.stride(row));
++    };
++    try std.testing.expectError(error.LoopKeysTooFar, k.at(0, 0x4000_0000_0000));
++}
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index 49427ba07..823ab0225 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -27,6 +27,8 @@ pub const index_ring = 2 * prefill_rows;
+ /// A solo prompt pass's rows (TF_GLM_CHUNK_SOLO): a whole ring, which a rebase at a grid point leaves it.
+ pub const solo_rows = index_ring;
+ 
++const b16Shapes = @import("cuda_state_shapes.zig").b16Shapes;
++const loop_mod = @import("cuda_loop.zig");
+ const Arena = @import("cuda_state_arena.zig").Arena;
+ const arena = @import("cuda_state_arena.zig").arena;
+ /// Rows a KV page holds: one dense latent chunk (latent.chunk), and the keys of its 128 pools.
+@@ -112,37 +114,6 @@ fn stateSizes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize
+     if (table) |t| if (ltable) try sizes.append(gpa, t * 4);
+     return sizes.toOwnedSlice(gpa);
+ }
+-/// A rank's B16 matmul shapes ([n, k]) whose split-K partials the buffers hold.
+-fn b16Shapes(w: *const weights.Weights) [12][2]usize {
+-    const c = &w.config;
+-    const s = &w.share;
+-    const n = s.kda.len() * c.kda_dim;
+-    const kw = @import("cuda_kda_block.zig").rowWidth(s.kda.len()); // TF_GLM_KDA_PAD
+-    const row = c.latentRow(); // kv_a: the latent, then its roped key columns
+-    const qh = c.nope + c.rope; // a q head
+-    return .{
+-        .{ kw, c.hidden },                  .{ n, c.kda_dim },                    .{ c.hidden, n },
+-        .{ c.q_lora + row, c.hidden },      .{ s.mla.len() * qh, c.q_lora },      .{ c.i_dim + c.i_heads, c.hidden },
+-        .{ c.i_heads * c.i_dim, c.q_lora }, .{ c.hidden, s.mla.len() * c.v_dim }, .{ 2 * s.shared.len(), c.hidden },
+-        .{ c.hidden, 2 * c.hidden }, // the MTP head's eh_proj
+-        if (c.exl3) .{ 2 * s.dense.len(), c.hidden } else .{ c.hidden, 2 * c.hidden }, // bf16 dense layers: [gate | up]
+-        if (c.exl3) .{ c.hidden, s.dense.len() } else .{ c.hidden, 2 * c.hidden }, // and down
+-    };
+-}
+-
+-test "GLM TP3: existing scratch covers raw projections through the 127-row split-K boundary" {
+-    const c = @import("config.zig").Config{};
+-    const Share = @import("cuda_shard.zig").Share;
+-    for (0..3) |rank| {
+-        const w: weights.Weights = .{ .gpa = std.testing.allocator, .config = c, .share = try Share.of(&c, rank, 3) };
+-        const shapes = b16Shapes(&w);
+-        for ([_]usize{ 1, 17, 64, 65, 127, 128, 2066 }) |rows| {
+-            var planned: usize = 4;
+-            for (shapes) |shape| planned = @max(planned, b16.partBytes(@min(rows, b16.rows_from - 1), shape[0], shape[1]));
+-            for (shapes[0..2]) |shape| try std.testing.expect(b16.partBytes(rows, shape[0], shape[1]) <= planned);
+-        }
+-    }
+-}
+ /// selectTokens' `ls` bytes in a Buffers and its decode select's rows of bit words (0 on a prompt's buffers).
+ fn selectLs(rows: usize, prefill: bool, seg: usize, np_max: usize) struct { bytes: usize, bits_rows: usize } {
+     const bits_rows: usize = if (prefill) 0 else @min(seg, sparse.wide_rows);
+@@ -171,6 +142,7 @@ test "GLM buffers: a paired chunk keeps its own token lists, which its shared in
+ 
+ test {
+     _ = @import("cuda_state_fused_test.zig");
++    _ = @import("cuda_state_shapes.zig");
+ }
+ /// The partials' row count: dense calls, or one sparse call; a fused launch reads none, roped rows never fuse.
+ pub fn partialRows(latent_row: usize, width: usize, rows: usize, prefill: bool, seg: usize, capacity: usize, fuse_rows: usize) usize {
+@@ -209,6 +181,7 @@ pub const Buffers = struct {
+     mcat: u64, // bf16 [rows][2 dims]: [enorm(me) | hnorm(hin)]
+     mx: u64, // bf16 [rows][dims]: its stream
+     part: u64, // fp32 [rows][dims]: this rank's partial rows a split exchange sends from
++    loop: ?loop_mod.Scratch = null, // GLM-5.4: the first cycle's picks and each cycle's input
+ 
+     pub fn init(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, mla_ovn: glue.Mla) !Buffers {
+         return make(d, w, rows, prefill, capacity, rows, prefill, null, false, mla_ovn);
+@@ -259,7 +232,7 @@ pub const Buffers = struct {
+         const qh: usize = c.nope + c.rope; // a q head
+         const part_rows = if (prefill) @min(rows, dsa_block.prompt_att_rows) else seg;
+         const nch = latent.chunksFor(@min(capacity, dense_reach) + seg);
+-        const width: usize = c.keyWidth(); // a token list (sparse.Geometry.width)
++        const width: usize = c.keyWidth() + if (c.loop.body > 0) c.loop.window else 0; // a token list, GLM-5.4's with its window
+         const partial_rows = partialRows(row, width, rows, prefill, seg, capacity, mla_ovn.fuse_rows);
+         const np_max = capacity / c.kpool;
+         const sel = selectLs(rows, prefill, seg, np_max);
+@@ -387,9 +360,12 @@ pub const Buffers = struct {
+             }
+             return t;
+         }
++        errdefer out.arena.buf.free();
++        out.loop = try loop_mod.Scratch.init(d, c, rows);
+         return out;
+     }
+     pub fn deinit(b: *Buffers) void {
++        if (b.loop) |*x| x.buf.free();
+         b.arena.buf.free();
+         b.* = undefined;
+     }
+@@ -432,6 +408,7 @@ pub const State = struct {
+     ltable: u64 = 0, // TF_GLM_KV_SPLIT: its latent rows' table, after `table` (the same ids until rows have owners)
+     kv8: bool = false, // E4M3 latent rows (codes and fp32 scales): on pages each part holds both
+     head: bool = true, // the target MTP head's cache holds rows (and on pages takes the pages' last part)
++    loop: ?loop_mod.Keys = null, // GLM-5.4: the looped layers' second key sets
+     pages: []const u32 = &.{}, // on pages: the page ids its table holds, in row order (none while no stream holds it)
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize) !State {
+@@ -493,6 +470,7 @@ pub const State = struct {
+             st.capacity = 0; // no rows until a stream's pages are mapped
+             st.place(w, q);
+         }
++        st.loop = try loop_mod.Keys.init(d, c);
+         return st;
+     }
+ 
+@@ -504,6 +482,7 @@ pub const State = struct {
+     }
+ 
+     pub fn deinit(st: *State) void {
++        if (st.loop) |*k| k.buf.free();
+         st.arena.buf.free();
+         st.gpa.free(st.cur);
+         st.gpa.free(st.caches);
+@@ -527,6 +506,7 @@ pub const State = struct {
+     pub fn restoreHost(st: *State, stream: cuda.Stream, pos: usize, mtp_len: usize, cur: []const u1, bases: [2]usize) !void {
+         @memcpy(st.cur, cur);
+         st.setBases(bases[0], bases[1]);
++        if (st.loop) |*k| k.end = 0; // a kept state carries no second keys: the next pass is refused
+         st.pending = 0;
+         st.prompt = false;
+         try st.setPos(stream, pos);
+diff --git a/zig/src/families/glm/cuda_state_shapes.zig b/zig/src/families/glm/cuda_state_shapes.zig
+new file mode 100644
+index 000000000..f7e0a208f
+--- /dev/null
++++ b/zig/src/families/glm/cuda_state_shapes.zig
+@@ -0,0 +1,36 @@
++//! The B16 matmul shapes a GLM rank launches, which size its buffers' split-K partials.
++const std = @import("std");
++const b16 = @import("cuda_b16.zig");
++const weights = @import("cuda_weights.zig");
++
++/// A rank's B16 matmul shapes ([n, k]) whose split-K partials the buffers hold.
++pub fn b16Shapes(w: *const weights.Weights) [12][2]usize {
++    const c = &w.config;
++    const s = &w.share;
++    const n = s.kda.len() * c.kda_dim;
++    const kw = @import("cuda_kda_block.zig").rowWidth(s.kda.len()); // TF_GLM_KDA_PAD
++    const row = c.latentRow(); // kv_a: the latent, then its roped key columns
++    const qh = c.nope + c.rope; // a q head
++    return .{
++        .{ kw, c.hidden },                  .{ n, c.kda_dim },                    .{ c.hidden, n },
++        .{ c.q_lora + row, c.hidden },      .{ s.mla.len() * qh, c.q_lora },      .{ c.i_dim + c.i_heads, c.hidden },
++        .{ c.i_heads * c.i_dim, c.q_lora }, .{ c.hidden, s.mla.len() * c.v_dim }, .{ 2 * s.shared.len(), c.hidden },
++        .{ c.hidden, 2 * c.hidden }, // the MTP head's eh_proj
++        if (c.exl3) .{ 2 * s.dense.len(), c.hidden } else .{ c.hidden, 2 * c.hidden }, // bf16 dense layers: [gate | up]
++        if (c.exl3) .{ c.hidden, s.dense.len() } else .{ c.hidden, 2 * c.hidden }, // and down
++    };
++}
++
++test "GLM TP3: existing scratch covers raw projections through the 127-row split-K boundary" {
++    const c = @import("config.zig").Config{};
++    const Share = @import("cuda_shard.zig").Share;
++    for (0..3) |rank| {
++        const w: weights.Weights = .{ .gpa = std.testing.allocator, .config = c, .share = try Share.of(&c, rank, 3) };
++        const shapes = b16Shapes(&w);
++        for ([_]usize{ 1, 17, 64, 65, 127, 128, 2066 }) |rows| {
++            var planned: usize = 4;
++            for (shapes) |shape| planned = @max(planned, b16.partBytes(@min(rows, b16.rows_from - 1), shape[0], shape[1]));
++            for (shapes[0..2]) |shape| try std.testing.expect(b16.partBytes(rows, shape[0], shape[1]) <= planned);
++        }
++    }
++}
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index 9c830b6f7..fe364f1ce 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -54,6 +54,7 @@ pub const Weights = struct {
+     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
+     mtp: ?Mtp = null,
+     draft_head: ?@import("cuda_tfq3.zig").DraftHead = null, // standalone draft head when MTP layer is skipped
++    loop_gates: [2]u64 = @splat(0), // GLM-5.4: each loop cycle's gate, [hidden weights | bias] bf16 (cuda_loop)
+     rope_inv: u64 = 0, // full GLM-5.3's roped dims' fp32 frequencies, every layer's (cuda_dsa_load)
+     tfq3: ?*@import("cuda_tfq3.zig").Store = null,
+     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+@@ -510,6 +511,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
+     try L.whole(embedding, .bf16);
+     w.embed = try L.put("embed", .{});
+     w.norm = try L.norm("norm.weight", .{}, "norm");
++    try @import("cuda_loop.zig").loadGates(&L, io, dir);
+     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
+     if (c.exl3_mul1) {
+         L.ck = &head_ck;
+diff --git a/zig/tests/cuda/glm_loop_tests.zig b/zig/tests/cuda/glm_loop_tests.zig
+index 2def56573..d4a61fedf 100644
+--- a/zig/tests/cuda/glm_loop_tests.zig
++++ b/zig/tests/cuda/glm_loop_tests.zig
+@@ -8,18 +8,30 @@ const Gpu = check.Gpu;
+ 
+ const tail = 8; // the reference keeps each pass's last rows
+ const Prompt = struct { name: []const u8, len: usize };
+-const prompts = [_]Prompt{ .{ .name = "short", .len = 100 }, .{ .name = "window", .len = 128 }, .{ .name = "long", .len = 2300 } };
++const prompts = [_]Prompt{ .{ .name = "short", .len = 100 }, .{ .name = "window", .len = 128 }, .{ .name = "long", .len = 2300 }, .{ .name = "wrap", .len = 2500 } };
+ 
+-/// Root mean square distance of `x` from `want`, over `want`'s own.
+-fn distance(x: []const f32, want: []const f32) f64 {
+-    var d: f64 = 0;
+-    var n: f64 = 0;
+-    for (x, want) |a, b| {
+-        d += (@as(f64, a) - b) * (@as(f64, a) - b);
+-        n += @as(f64, b) * b;
++/// Squared distances from the fp32 reference, summed over rows: this engine's, its bf16 run's, and fp32's own size.
++const Sums = struct {
++    ours: f64 = 0,
++    theirs: f64 = 0,
++    size: f64 = 0,
++
++    fn add(s: *Sums, got: []const f32, near: []const f32, want: []const f32) void {
++        for (got, near, want) |g, n, w| {
++            s.ours += (@as(f64, g) - w) * (@as(f64, g) - w);
++            s.theirs += (@as(f64, n) - w) * (@as(f64, n) - w);
++            s.size += @as(f64, w) * w;
++        }
+     }
+-    return @sqrt(d / n);
+-}
++
++    /// Our distance is at most `most` times the bf16 reference's: the same arithmetic in another order.
++    fn within(s: Sums, most: f64, name: []const u8) !void {
++        const ours = @sqrt(s.ours / s.size);
++        const theirs = @sqrt(s.theirs / s.size);
++        try check.expect(ours <= most * theirs, "{s}: {e:.3} from fp32, the bf16 reference {e:.3}", .{ name, ours, theirs });
++        check.pass("{s}: {e:.3} from fp32, the bf16 reference {e:.3}", .{ name, ours, theirs });
++    }
++};
+ 
+ fn floats(a: std.mem.Allocator, ck: *core.Checkpoint, name: []const u8) ![]f32 {
+     const x = try ck.get(name);
+@@ -31,10 +43,11 @@ fn floats(a: std.mem.Allocator, ck: *core.Checkpoint, name: []const u8) ![]f32 {
+ /// The last row's picked tokens, as the last layer attended them, against the fp32 reference's.
+ fn picks(gpu: Gpu, a: std.mem.Allocator, e: *glm.engine.Engine, fp32: *core.Checkpoint, name: []const u8, layer: u32, rows: usize) !void {
+     const w = e.c.i_topk;
++    const lists = if (layer < e.c.loop.prelude) e.bp.dsa else e.bp.loop.?.lists(&e.c, e.bp.dsa, layer);
+     var count: i32 = 0;
+-    try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(&count, e.bp.dsa.counts + (rows - 1) * 4, 4), "cuMemcpyDtoH");
++    try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(&count, lists.counts + (rows - 1) * 4, 4), "cuMemcpyDtoH");
+     const got = try a.alloc(i32, w);
+-    try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(got.ptr, e.bp.dsa.tokens + (rows - 1) * w * 4, w * 4), "cuMemcpyDtoH");
++    try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(got.ptr, lists.tokens + (rows - 1) * w * 4, w * 4), "cuMemcpyDtoH");
+     const x = try fp32.get(try std.fmt.allocPrint(a, "{s}.step0.picks{d}", .{ name, layer }));
+     const want = try a.alloc(i32, x.bytes.len / 4);
+     @memcpy(std.mem.sliceAsBytes(want), x.bytes);
+@@ -45,7 +58,79 @@ fn picks(gpu: Gpu, a: std.mem.Allocator, e: *glm.engine.Engine, fp32: *core.Chec
+     std.debug.print("{s} after run {d}: {d} picks, {d} of them not the reference's\n", .{ name, layer, count, other });
+ }
+ 
+-/// `glm-loop-check <ckpt> <refs> <layers>`: prompt rows after the first `layers` runs; refs holds fp32/ and bf16/.
++const Refs = struct { fp32: *core.Checkpoint, bf16: *core.Checkpoint };
++
++/// The last `n` of `rows` rows at `hidden` against the reference's `name`: at most twice its bf16 run's distance.
++fn compare(gpu: Gpu, a: std.mem.Allocator, e: *glm.engine.Engine, refs: Refs, hidden: u64, rows: usize, n: usize, name: []const u8, pooled: *Sums) !void {
++    const D = e.c.hidden;
++    const half = try a.alloc(u16, n * D);
++    const got = try a.alloc(f32, n * D);
++    try e.stream.synchronize();
++    try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(half.ptr, hidden + (rows - n) * D * 2, half.len * 2), "cuMemcpyDtoH");
++    for (got, half) |*f, h| f.* = @bitCast(@as(u32, h) << 16);
++    const all = try floats(a, refs.fp32, name);
++    const want = all[all.len - got.len ..];
++    const near = try floats(a, refs.bf16, name);
++    var one: Sums = .{};
++    one.add(got, near[near.len - got.len ..], want);
++    pooled.add(got, near[near.len - got.len ..], want);
++    try one.within(2, name);
++}
++
++/// The second key set of one looped layer, row by row as each was first listed: later lists must reach the same bytes.
++const Shadow = struct {
++    layer: u32,
++    rows: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
++
++    /// The last row's list at position `q`: the first cycle's keys, then the last 128 positions' own rows, unchanged.
++    fn verify(x: *Shadow, gpu: Gpu, a: std.mem.Allocator, f: *const glm.forward.Forward, e: *glm.engine.Engine, rows: usize) !void {
++        const c = &e.c;
++        const r = f.ranks[0];
++        const k: glm.dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops() };
++        try glm.loop.keyLists(k, f.stream, r, x.layer, rows);
++        try f.stream.synchronize();
++        const q = r.st.pos + rows - 1;
++        const w = c.keyWidth() + c.loop.window;
++        const list = try a.alloc(i32, w);
++        var count: i32 = 0;
++        try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(&count, r.b.dsa.counts + (rows - 1) * 4, 4), "cuMemcpyDtoH");
++        try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(list.ptr, r.b.dsa.tokens + (rows - 1) * w * 4, w * 4), "cuMemcpyDtoH");
++        const own = @min(q + 1, c.loop.window);
++        const first = @min(q + 1, c.keyWidth());
++        try check.expect(count == first + own, "layer {d} at {d}: {d} keys, not {d} and {d}", .{ x.layer, q, count, first, own });
++        for (list[0..first], 0..) |t, i| try check.expect(t >= 0 and t <= q and (q >= c.keyWidth() or t == i), "layer {d} at {d}: key {d} is row {d}", .{ x.layer, q, i, t });
++        for (list[first..][0..own], 0..) |t, i| {
++            const p = q + 1 - own + i;
++            const row = try a.alloc(u8, c.latentRow() * 2);
++            const at = @as(i64, @intCast(r.st.caches[x.layer].lc)) + @as(i64, t) * @as(i64, @intCast(row.len));
++            try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(row.ptr, @intCast(at), row.len), "cuMemcpyDtoH");
++            const had = try x.rows.getOrPut(a, p);
++            if (!had.found_existing) {
++                try check.expect(!std.mem.allEqual(u8, row, 0), "layer {d} at {d}: position {d}'s own key was never written", .{ x.layer, q, p });
++                had.value_ptr.* = row;
++            } else try check.expect(std.mem.eql(u8, had.value_ptr.*, row), "layer {d} at {d}: position {d}'s own key is not the row written for it", .{ x.layer, q, p });
++        }
++    }
++};
++
++/// One-token steps on the reference's ids from the prompt's end; with `drafts`, wrong rows follow each and are dropped.
++fn steps(gpu: Gpu, a: std.mem.Allocator, e: *glm.engine.Engine, refs: Refs, p: Prompt, ids: []const u32, drafts: usize, shadows: []Shadow) !void {
++    var one: [1]glm.forward.Rank = undefined;
++    const f = e.view(&e.bd, &one);
++    var pooled: Sums = .{};
++    for (1..141) |step| {
++        var window: [8]i32 = @splat(7);
++        window[0] = @intCast(ids[p.len + step - 1]);
++        try f.run(window[0 .. 1 + drafts]);
++        for ([_]usize{ 1, 27, 28, 29, 60, 61, 62, 140 }) |s| if (s == step)
++            try compare(gpu, a, e, refs, e.bd.hidden, 1, 1, try std.fmt.allocPrint(a, "{s}.step{d}.final", .{ p.name, step }), &pooled);
++        if (drafts == 0) for (shadows) |*x| try x.verify(gpu, a, &f, e, 1);
++        try f.commit(1);
++    }
++    try pooled.within(1.25, try std.fmt.allocPrint(a, "{s}: the steps together", .{p.name})); // one row's near-tied picks average out
++}
++
++/// `glm-loop-check <ckpt> <refs> <layers>`: a prompt after `layers` runs; with every layer, 140 steps too.
+ pub fn run(gpu: Gpu, checkpoint: []const u8, refs: []const u8, layers_text: []const u8) !void {
+     var arena = std.heap.ArenaAllocator.init(gpu.gpa);
+     defer arena.deinit();
+@@ -66,7 +151,6 @@ pub fn run(gpu: Gpu, checkpoint: []const u8, refs: []const u8, layers_text: []co
+     defer e.deinit();
+     const loop = e.c.loop;
+     try check.expect(loop.body > 0, "glm-loop-check takes a glm_loop checkpoint", .{});
+-    try check.expect(layers <= loop.prelude + loop.body, "{d} layers go past the loop's first cycle", .{layers});
+     var fp32 = try core.Checkpoint.openModelPrefix(gpu.gpa, gpu.io, try std.fs.path.join(a, &.{ refs, "fp32" }), "");
+     defer core.checkpoint.cache.close(&fp32);
+     var bf16 = try core.Checkpoint.openModelPrefix(gpu.gpa, gpu.io, try std.fs.path.join(a, &.{ refs, "bf16" }), "");
+@@ -74,23 +158,20 @@ pub fn run(gpu: Gpu, checkpoint: []const u8, refs: []const u8, layers_text: []co
+     const ids_t = try fp32.get("ids");
+     const ids = try a.alloc(u32, ids_t.bytes.len / 4);
+     @memcpy(std.mem.sliceAsBytes(ids), ids_t.bytes);
+-    const D = e.c.hidden;
+-    const half = try a.alloc(u16, tail * D);
+-    const got = try a.alloc(f32, tail * D);
+-    for (prompts) |p| {
++    const both: Refs = .{ .fp32 = &fp32, .bf16 = &bf16 };
++    const whole = layers == e.c.layers;
++    for ([_]usize{ 0, 3 }) |drafts| for (prompts) |p| {
++        if (drafts > 0 and !whole) continue;
+         try e.begin(null);
+         _ = try e.prefill(ids[0..p.len], null, null, null);
+         const rows = if (p.len % glm.engine.prompt_rows == 0) glm.engine.prompt_rows else p.len % glm.engine.prompt_rows;
+-        try e.stream.synchronize();
+-        try gpu.d.check(gpu.d.api.cuMemcpyDtoH_v2(half.ptr, e.bp.hidden + (rows - tail) * D * 2, half.len * 2), "cuMemcpyDtoH");
+-        for (got, half) |*f, h| f.* = @bitCast(@as(u32, h) << 16);
+-        if (p.len > e.c.i_topk) try picks(gpu, a, e, &fp32, p.name, layers - 1, rows);
+-        const name = try std.fmt.allocPrint(a, "{s}.step0.run{d}", .{ p.name, layers - 1 });
+-        const want = try floats(a, &fp32, name);
+-        const ours = distance(got, want);
+-        const theirs = distance(try floats(a, &bf16, name), want);
+-        // twice the bf16 reference's own distance from fp32: the same arithmetic in another order, not another function
+-        try check.expect(ours <= 2 * theirs, "{s} after run {d}: {e:.3} from fp32, the bf16 reference {e:.3}", .{ p.name, layers - 1, ours, theirs });
+-        check.pass("{s} after run {d}: {e:.3} from fp32, the bf16 reference {e:.3}", .{ p.name, layers - 1, ours, theirs });
+-    }
++        if (p.len > e.c.i_topk and !whole) try picks(gpu, a, e, &fp32, p.name, layers - 1, rows);
++        const name = if (whole) try std.fmt.allocPrint(a, "{s}.step0.final", .{p.name}) else try std.fmt.allocPrint(a, "{s}.step0.run{d}", .{ p.name, layers - 1 });
++        var pass: Sums = .{};
++        try compare(gpu, a, e, both, e.bp.hidden, rows, tail, name, &pass);
++        if (!whole) continue;
++        var shadows = [_]Shadow{ .{ .layer = loop.prelude }, .{ .layer = loop.prelude + loop.body - 1 } };
++        try steps(gpu, a, e, both, p, ids, drafts, &shadows);
++        if (drafts == 0) check.pass("{s}: every key list of 140 steps reaches the rows written for it, layers {d} and {d}", .{ p.name, shadows[0].layer, shadows[1].layer });
++    };
+ }
+-- 
+2.53.0
+

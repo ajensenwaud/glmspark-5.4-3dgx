@@ -1,0 +1,392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 08:55:52 +1100
+Subject: [PATCH] glm: read GLM-5.4's image tower on CUDA
+
+Its merged rows are 6,144 wide, and its SwiGLUs have no clamp. Both now come
+from the config. GLM-5.3-Flash keeps its sizes.
+---
+ zig/src/families/glm/cuda_vision.zig       | 61 +++++++++++++++-------
+ zig/src/families/glm/vision_config.zig     | 18 +++++--
+ zig/src/families/glm/vision_names.zig      | 48 ++++++++++-------
+ zig/src/families/glm/vision_names_test.zig | 21 +++++---
+ zig/tests/cuda/glm_vision_tests.zig        |  6 +--
+ 5 files changed, 101 insertions(+), 53 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_vision.zig b/zig/src/families/glm/cuda_vision.zig
+index c03421332..d36dee129 100644
+--- a/zig/src/families/glm/cuda_vision.zig
++++ b/zig/src/families/glm/cuda_vision.zig
+@@ -1,4 +1,4 @@
+-//! GLM-5.3-Flash's image tower on CUDA as glm5_next/vision.py: patches to the language model's rows (rank 0 encodes).
++//! The GLM image tower on CUDA as glm5_next/vision.py: patches to the language model's rows (rank 0 encodes).
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
+@@ -7,6 +7,7 @@ const core = @import("core");
+ const formats = @import("cuda_formats.zig");
+ const projection = @import("cuda_proj.zig");
+ const tower_names = @import("vision_names.zig");
++const vcfg = @import("vision_config.zig");
+ const attn = @import("cuda_vision_attn.zig");
+ 
+ const H: i64 = 1024; // hidden
+@@ -15,13 +16,11 @@ const HD = attn.HD;
+ const MLP: i64 = 4096;
+ const PATCH: i64 = 1176; // 3 channels x 2 frames x 14 x 14
+ const MERGE: i64 = 2;
+-const OUT: i64 = 4096; // the merged rows' width (the language model's)
+ const PROJ: i64 = 10240; // the merger's SwiGLU width
+ pub const DEPTH = 24;
+ const CHUNK = attn.CHUNK;
+ const ROWS: i64 = 4096; // rows a linear's fp32 product covers (the scratch's bound)
+ pub const EPS: f32 = 1e-5;
+-const LIMIT: f32 = 10.0;
+ 
+ const weights = @import("cuda_vision_weights.zig");
+ const Lin = weights.Lin;
+@@ -130,12 +129,14 @@ pub const Tower = struct {
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+     lt: cuda.cublaslt.Library,
++    out: i64 = vcfg.out_hidden, // the merged rows' width (the language model's)
++    limit: f32 = 10, // the SwiGLUs' clamp; infinity: none
+     mem: weights.Weights,
+     blocks: [DEPTH]Block = undefined,
+     patch_w: u64 = 0,
+     patch_b: u64 = 0,
+     post: u64 = 0,
+-    down_w: u64 = 0, // [4096, 2, 2, 1024]: the conv's taps in the merge block's (row, col) order, then the channels
++    down_w: u64 = 0, // [out, 2, 2, 1024]: the conv's taps in the merge block's (row, col) order, then the channels
+     down_b: u64 = 0,
+     m_proj: Lin = .{ .bf16 = 0 },
+     m_ln_w: u64 = 0,
+@@ -154,7 +155,7 @@ pub const Tower = struct {
+     full: ?cuda.vit.Attention = null, // TF_GLM_VISION_FUSED=1: vit's full attention, no scores or weights written
+ 
+     /// The tower's tensors (either prefix) in one allocation: bf16 as stored, MXFP8 and NVFP4 packed for ``ql``.
+-    pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, ql: cuda.qlinear.Linear) !Tower {
++    pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, ql: cuda.qlinear.Linear, c: *const vcfg.Config) !Tower {
+         var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &tower_names.prefixes);
+         defer core.checkpoint.cache.close(&ck);
+         var tally: tower_names.Tally = .{};
+@@ -174,7 +175,7 @@ pub const Tower = struct {
+                 total += std.mem.alignForward(u64, p.codes, 256) + std.mem.alignForward(u64, p.scales, 256);
+             } else total += std.mem.alignForward(u64, (try ck.get(name)).bytes.len, 256);
+         };
+-        var t: Tower = .{ .gpa = gpa, .d = d, .lt = try cuda.cublaslt.Library.open(), .mem = try weights.Weights.alloc(d, total, try weights.onHost()), .ql = ql, .inv_freq = try cuda.DeviceBuffer.alloc(d, 16 * 4), .linears = .init(gpa), .ws = undefined };
++        var t: Tower = .{ .gpa = gpa, .d = d, .out = c.out, .limit = c.limit, .lt = try cuda.cublaslt.Library.open(), .mem = try weights.Weights.alloc(d, total, try weights.onHost()), .ql = ql, .inv_freq = try cuda.DeviceBuffer.alloc(d, 16 * 4), .linears = .init(gpa), .ws = undefined };
+         errdefer t.deinit();
+         t.bytes = t.mem.deviceBytes();
+         t.ws = try cuda.DeviceBuffer.alloc(d, t.ws_len);
+@@ -196,7 +197,7 @@ pub const Tower = struct {
+             var bytes = ten.bytes;
+             var perm: []u16 = &.{};
+             defer gpa.free(perm);
+-            if (try tower_names.arrangement(name[pre.len..], ten.shape[0..ten.rank])) |ab| { // a conv kernel as the tower reads it
++            if (try tower_names.arrangement(name[pre.len..], ten.shape[0..ten.rank], c.out)) |ab| { // a conv kernel as the tower reads it
+                 const src = std.mem.bytesAsSlice(u16, @as([]align(1) const u8, bytes));
+                 perm = try gpa.alloc(u16, src.len);
+                 tower_names.transposeRows(perm, src, ab[0], ab[1]);
+@@ -345,8 +346,9 @@ pub const Tower = struct {
+     /// out = bf16(x . W^T + bias) (bias 0: none), in row chunks through ``acc``; with ``x32``, x32 += that instead.
+     fn dense(t: *Tower, ru: *const Run, x: u64, w: Lin, bias: u64, out: u64, x32: u64, acc: u64, m: i64, n: i64, kk: i64) !void {
+         var r: i64 = 0;
+-        while (r < m) : (r += ROWS) {
+-            const rows = @min(ROWS, m - r);
++        const step = linearRows(n);
++        while (r < m) : (r += step) {
++            const rows = @min(step, m - r);
+             try t.project(ru, x + @as(u64, @intCast(r * kk * 2)), w, acc, rows, n, kk, true);
+             var a: cuda.Args = .{};
+             a.add(acc);
+@@ -376,7 +378,7 @@ pub const Tower = struct {
+             a.add(out + @as(u64, @intCast(r * n * 2)));
+             a.add(@as(i64, rows * n));
+             a.add(@as(i32, @intCast(n)));
+-            a.add(LIMIT);
++            a.add(t.limit);
+             try launch(ru, ru.f.swiglu, grid1(rows * n), 256, &a);
+         }
+     }
+@@ -391,14 +393,24 @@ pub const Tower = struct {
+         try launch(ru, ru.f.rmsnorm, .{ .x = @intCast(rows) }, 256, &a);
+     }
+ 
++    /// Rows of an `n`-wide linear whose fp32 product fits the scratch.
++    fn linearRows(n: i64) i64 {
++        return @divFloor(ROWS * MLP, @max(n, MLP));
++    }
++
++    /// The bf16 rows a pass holds twice (xn, att): its patches', then the merged ones, wider in all on GLM-5.4.
++    fn rowBytes(patches: i64, out: i64) i64 {
++        return @max(patches * H, @divFloor(patches, MERGE * MERGE) * out) * 2;
++    }
++
+     /// Scratch bytes ``encode`` takes for ``patches`` patches in segments of ``seg``.
+-    pub fn scratchBytes(patches: i64, seg: i64) u64 {
++    pub fn scratchBytes(patches: i64, seg: i64, out: i64) u64 {
+         const N = patches;
+         const q = @min(CHUNK, seg);
+-        return @intCast(N * PATCH * 4 + N * H * 4 + N * H * 2 * 5 + N * MLP * 2 + 2 * ROWS * MLP * 4 + q * seg * 6 + q * HD * 4 + q * 4 + N * 8 + 16 * 1024);
++        return @intCast(N * PATCH * 4 + N * H * 4 + N * H * 2 * 3 + rowBytes(N, out) * 2 + N * MLP * 2 + 2 * ROWS * MLP * 4 + q * seg * 6 + q * HD * 4 + q * 4 + N * 8 + 16 * 1024);
+     }
+ 
+-    /// Features of an image or video (``grid`` [t, h, w]): fp32 patches [t h w, 1176] -> ``out`` [t h w / 4, 4096].
++    /// Features of an image or video (``grid`` [t, h, w]): fp32 patches [t h w, 1176] -> ``out`` [t h w / 4, t.out].
+     pub fn encode(t: *Tower, ru: *const Run, patches: []const f32, grid: [3]i64, out: u64) !void {
+         const d = t.d;
+         const gt = grid[0];
+@@ -421,7 +433,7 @@ pub const Tower = struct {
+             pos[@intCast(i * 2)] = @intCast(block_row * MERGE + in_row);
+             pos[@intCast(i * 2 + 1)] = @intCast(block_col * MERGE + in_col);
+         }
+-        var scratch = try cuda.DeviceBuffer.alloc(d, scratchBytes(N, seg));
++        var scratch = try cuda.DeviceBuffer.alloc(d, scratchBytes(N, seg, t.out));
+         defer scratch.free();
+         var at: u64 = scratch.ptr;
+         const take = struct {
+@@ -434,11 +446,11 @@ pub const Tower = struct {
+         const q_rows = @min(CHUNK, seg);
+         const p32 = take(&at, N * PATCH * 4);
+         const x32 = take(&at, N * H * 4);
+-        const xn = take(&at, N * H * 2);
++        const xn = take(&at, rowBytes(N, t.out));
+         const qh = take(&at, N * H * 2);
+         const kh = take(&at, N * H * 2);
+         const vt = take(&at, N * H * 2);
+-        const att = take(&at, N * H * 2);
++        const att = take(&at, rowBytes(N, t.out));
+         const big = take(&at, N * MLP * 2);
+         const acc = take(&at, ROWS * MLP * 4);
+         const acc2 = take(&at, ROWS * MLP * 4);
+@@ -487,12 +499,14 @@ pub const Tower = struct {
+         try t.bring(ru, DEPTH + 1);
+         try rmsnorm(ru, x32, t.post, xn, N, H);
+         const M = @divExact(N, MERGE * MERGE);
++        const OUT = t.out;
+         try t.dense(ru, xn, .{ .bf16 = t.down_w }, t.down_b, att, 0, acc, M, OUT, 4 * H);
+         // the merger: projection, LayerNorm + GELU, the limited SwiGLU to 10240 and back
+         try t.bring(ru, DEPTH + 2);
+         var r: i64 = 0;
+-        while (r < M) : (r += ROWS) {
+-            const rows = @min(ROWS, M - r);
++        const wide = linearRows(OUT);
++        while (r < M) : (r += wide) {
++            const rows = @min(wide, M - r);
+             try t.project(ru, att + @as(u64, @intCast(r * OUT * 2)), t.m_proj, acc, rows, OUT, OUT, true);
+             var a: cuda.Args = .{};
+             a.add(acc);
+@@ -560,3 +574,14 @@ test "vision MXFP8 refuses a lane requiring unowned slice partials before upload
+     try fits(.{ .lane = &lane }, p);
+     try std.testing.expectError(error.FormatNotLoaded, fits(.{}, p));
+ }
++
++test "GLM vision scratch: GLM-5.3-Flash's sizes stand, and GLM-5.4's wider merged rows fit every buffer they pass" {
++    const t = std.testing;
++    try t.expectEqual(ROWS, Tower.linearRows(3 * H));
++    try t.expectEqual(ROWS, Tower.linearRows(vcfg.out_hidden));
++    try t.expect(Tower.linearRows(vcfg.loop_out_hidden) * vcfg.loop_out_hidden <= ROWS * MLP);
++    for ([_]i64{ 4, 1024, 32000 }) |n| {
++        try t.expectEqual(n * H * 2, Tower.rowBytes(n, vcfg.out_hidden));
++        for ([_]i64{ vcfg.out_hidden, vcfg.loop_out_hidden }) |out| try t.expect(Tower.rowBytes(n, out) >= @divExact(n, 4) * out * 2);
++    }
++}
+diff --git a/zig/src/families/glm/vision_config.zig b/zig/src/families/glm/vision_config.zig
+index 01ae79401..c8b7f1576 100644
+--- a/zig/src/families/glm/vision_config.zig
++++ b/zig/src/families/glm/vision_config.zig
+@@ -1,4 +1,4 @@
+-//! GLM-5.3-Flash's image tower: its shape and config reading, Metal-free (every backend's image.zig reads it).
++//! The image tower of GLM-5.3-Flash and GLM-5.4: its shape and config reading, Metal-free (every backend's image.zig reads it).
+ const std = @import("std");
+ 
+ // The tower this file reads; `Config.parse` refuses a checkpoint whose vision_config differs.
+@@ -8,6 +8,7 @@ pub const head_dim = 64;
+ pub const depth = 24;
+ pub const mlp_inter = 4096;
+ pub const out_hidden = 4096; // the language model's width
++pub const loop_out_hidden = 6144; // GLM-5.4's
+ pub const merger_inter = 10240;
+ pub const patch = 14;
+ pub const temporal = 2;
+@@ -20,7 +21,9 @@ pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4 };
+ 
+ pub const Config = struct {
+     eps: f32 = 1e-5,
+-    limit: f32 = 10, // swiglu_limit
++    out: u32 = out_hidden, // the merged rows' width
++    axes: bool = false, // GLM-5.4: an image's rows sit at a time, a height and a width (cuda_axes.zig)
++    limit: f32 = 10, // swiglu_limit; infinity: no clamp
+     image_token: u32,
+     image_start: u32,
+     image_end: u32,
+@@ -35,7 +38,9 @@ pub const Config = struct {
+         const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, config_json, .{});
+         const vc = doc.object.get("vision_config") orelse return null;
+         if (vc != .object) return null;
+-        const want = .{ .{ "depth", depth }, .{ "hidden_size", hidden }, .{ "num_heads", heads }, .{ "intermediate_size", mlp_inter }, .{ "out_hidden_size", out_hidden }, .{ "projection_intermediate_size", merger_inter }, .{ "patch_size", patch }, .{ "temporal_patch_size", temporal }, .{ "spatial_merge_size", merge }, .{ "in_channels", 3 } };
++        const loop = if (vc.object.get("model_type")) |v| v == .string and std.mem.eql(u8, v.string, "glm_loop_vision") else false;
++        const out: u32 = if (loop) loop_out_hidden else out_hidden;
++        const want = .{ .{ "depth", depth }, .{ "hidden_size", hidden }, .{ "num_heads", heads }, .{ "intermediate_size", mlp_inter }, .{ "out_hidden_size", out }, .{ "projection_intermediate_size", merger_inter }, .{ "patch_size", patch }, .{ "temporal_patch_size", temporal }, .{ "spatial_merge_size", merge }, .{ "in_channels", 3 } };
+         inline for (want) |kv| {
+             const v = vc.object.get(kv[0]) orelse return error.VisionConfig;
+             if (v != .integer or v.integer != kv[1]) {
+@@ -45,9 +50,12 @@ pub const Config = struct {
+         }
+         const act = vc.object.get("hidden_act") orelse return error.VisionConfig;
+         if (act != .string or !std.mem.eql(u8, act.string, "silu")) return error.VisionConfig;
+-        var c: Config = .{ .image_token = 0, .image_start = 0, .image_end = 0, .mean = .{ 0.48145466, 0.4578275, 0.40821073 }, .std = .{ 0.26862954, 0.26130258, 0.27577711 }, .min_tokens = 16, .max_tokens = 8000 };
++        var c: Config = .{ .out = out, .axes = loop, .limit = if (loop) std.math.inf(f32) else 10, .image_token = 0, .image_start = 0, .image_end = 0, .mean = .{ 0.48145466, 0.4578275, 0.40821073 }, .std = .{ 0.26862954, 0.26130258, 0.27577711 }, .min_tokens = 16, .max_tokens = 8000 };
+         if (vc.object.get("rms_norm_eps")) |v| c.eps = @floatCast(number(v) orelse return error.VisionConfig);
+-        if (vc.object.get("swiglu_limit")) |v| c.limit = @floatCast(number(v) orelse return error.VisionConfig);
++        if (vc.object.get("swiglu_limit")) |v| if (!loop or v != .null) {
++            c.limit = @floatCast(number(v) orelse return error.VisionConfig);
++            if (loop and c.limit <= 0) c.limit = std.math.inf(f32); // the release's rule: zero or less is no clamp
++        };
+         const text = doc.object.get("text_config") orelse doc; // where config.zig reads the vocabulary
+         const size = if (text == .object) text.object.get("vocab_size") else null;
+         const vocab = if (size != null and size.? == .integer) size.?.integer else return error.VisionConfig;
+diff --git a/zig/src/families/glm/vision_names.zig b/zig/src/families/glm/vision_names.zig
+index f744b5137..3782076ae 100644
+--- a/zig/src/families/glm/vision_names.zig
++++ b/zig/src/families/glm/vision_names.zig
+@@ -1,4 +1,4 @@
+-//! GLM-5.3-Flash's image tower tensors: names under either checkpoint prefix, shapes and conv layouts (every backend).
++//! The GLM image tower's tensors: names under either checkpoint prefix, shapes and conv layouts (every backend).
+ const std = @import("std");
+ const vc = @import("vision_config.zig");
+ 
+@@ -34,22 +34,31 @@ const block = .{
+     .{ "mlp.down_proj.weight", BlockPart.down_w, &[_]usize{ vc.hidden, vc.mlp_inter } },
+     .{ "mlp.down_proj.bias", BlockPart.down_b, &[_]usize{vc.hidden} },
+ };
+-const tail = .{
+-    .{ "post_layernorm.weight", Part.post_norm, &[_]usize{vc.hidden} },
+-    .{ "downsample.weight", Part.down_w, &[_]usize{ vc.out_hidden, vc.hidden, vc.merge, vc.merge } },
+-    .{ "downsample.bias", Part.down_b, &[_]usize{vc.out_hidden} },
+-    .{ "merger.proj.weight", Part.m_proj, &[_]usize{ vc.out_hidden, vc.out_hidden } },
+-    .{ "merger.post_projection_norm.weight", Part.m_norm_w, &[_]usize{vc.out_hidden} },
+-    .{ "merger.post_projection_norm.bias", Part.m_norm_b, &[_]usize{vc.out_hidden} },
+-    .{ "merger.gate_proj.weight", Part.m_gate, &[_]usize{ vc.merger_inter, vc.out_hidden } },
+-    .{ "merger.up_proj.weight", Part.m_up, &[_]usize{ vc.merger_inter, vc.out_hidden } },
+-    .{ "merger.down_proj.weight", Part.m_down, &[_]usize{ vc.out_hidden, vc.merger_inter } },
+-};
++/// The tensors after the blocks, `out` the language model's width.
++fn Tail(comptime out: usize) type {
++    return struct {
++        const list = .{
++            .{ "post_layernorm.weight", Part.post_norm, &[_]usize{vc.hidden} },
++            .{ "downsample.weight", Part.down_w, &[_]usize{ out, vc.hidden, vc.merge, vc.merge } },
++            .{ "downsample.bias", Part.down_b, &[_]usize{out} },
++            .{ "merger.proj.weight", Part.m_proj, &[_]usize{ out, out } },
++            .{ "merger.post_projection_norm.weight", Part.m_norm_w, &[_]usize{out} },
++            .{ "merger.post_projection_norm.bias", Part.m_norm_b, &[_]usize{out} },
++            .{ "merger.gate_proj.weight", Part.m_gate, &[_]usize{ vc.merger_inter, out } },
++            .{ "merger.up_proj.weight", Part.m_up, &[_]usize{ vc.merger_inter, out } },
++            .{ "merger.down_proj.weight", Part.m_down, &[_]usize{ out, vc.merger_inter } },
++        };
++    };
++}
+ 
+-pub const count = head.len + vc.depth * block.len + tail.len;
++pub const count = head.len + vc.depth * block.len + Tail(vc.out_hidden).list.len;
+ 
+ /// Every tower tensor, in the Metal tower's buffer order.
+-pub const tensors: [count]Spec = table: {
++pub const tensors: [count]Spec = table(vc.out_hidden);
++/// GLM-5.4's, whose language model is wider.
++const loop_tensors: [count]Spec = table(vc.loop_out_hidden);
++
++fn table(comptime width: usize) [count]Spec {
+     @setEvalBranchQuota(200_000);
+     var out: [count]Spec = undefined;
+     var n: usize = 0;
+@@ -61,12 +70,12 @@ pub const tensors: [count]Spec = table: {
+         out[n] = .{ .suffix = std.fmt.comptimePrint("blocks.{d}.{s}", .{ i, t[0] }), .shape = t[2], .place = .{ .block = .{ .i = i, .part = t[1] } } };
+         n += 1;
+     };
+-    for (tail) |t| {
++    for (Tail(width).list) |t| {
+         out[n] = .{ .suffix = t[0], .shape = t[2], .place = .{ .top = t[1] } };
+         n += 1;
+     }
+-    break :table out;
+-};
++    return out;
++}
+ 
+ fn index(suffix: []const u8) ?usize {
+     for (tensors, 0..) |t, i| if (std.mem.eql(u8, t.suffix, suffix)) return i;
+@@ -142,8 +151,9 @@ pub fn transposeOf(spec: Spec, layout: Layout) ?[2]usize {
+ }
+ 
+ /// For the conv kernel stored under `suffix` with shape `stored`, its row transpose (null: none or not a kernel).
+-pub fn arrangement(suffix: []const u8, stored: []const usize) error{BadVisionShape}!?[2]usize {
+-    const spec = tensors[index(suffix) orelse return null];
++pub fn arrangement(suffix: []const u8, stored: []const usize, out: usize) error{BadVisionShape}!?[2]usize {
++    const at = index(suffix) orelse return null;
++    const spec = if (out == vc.loop_out_hidden) loop_tensors[at] else tensors[at];
+     if (!conv(spec)) return null;
+     return transposeOf(spec, layoutOf(spec, stored) orelse {
+         say("glm vision: {s} is {any}; the tower reads {any} or its channels-last layout", .{ suffix, stored, spec.shape });
+diff --git a/zig/src/families/glm/vision_names_test.zig b/zig/src/families/glm/vision_names_test.zig
+index d16bd38b6..460d386d6 100644
+--- a/zig/src/families/glm/vision_names_test.zig
++++ b/zig/src/families/glm/vision_names_test.zig
+@@ -119,14 +119,19 @@ test "GLM vision names: both layouts of the conv kernels reach the tower as the
+ 
+ test "GLM vision names: CUDA's per-tensor arrangement matches the plan's and refuses a third kernel shape" {
+     const original = vn.tensors[0].shape;
+-    try std.testing.expectEqual(@as(?[2]usize, null), try vn.arrangement("patch_embed.proj.weight", original));
+-    try std.testing.expectEqual(@as(?[2]usize, .{ 392, 3 }), try vn.arrangement("patch_embed.proj.weight", &patch_last));
+-    try std.testing.expectEqual(@as(?[2]usize, .{ vc.hidden, 4 }), try vn.arrangement("downsample.weight", &.{ vc.out_hidden, vc.hidden, 2, 2 }));
+-    try std.testing.expectEqual(@as(?[2]usize, null), try vn.arrangement("downsample.weight", &down_last));
+-    try std.testing.expectEqual(@as(?[2]usize, null), try vn.arrangement("blocks.0.attn.qkv.weight", &.{ 1, 2 }));
+-    try std.testing.expectEqual(@as(?[2]usize, null), try vn.arrangement("blocks.0.attn.qkv.weight_scale", &.{ 1, 2 }));
+-    try std.testing.expectError(error.BadVisionShape, vn.arrangement("patch_embed.proj.weight", &.{ vc.hidden, 3, 14, 14, 2 }));
+-    try std.testing.expectError(error.BadVisionShape, vn.arrangement("downsample.weight", &.{ vc.out_hidden, 2, vc.hidden, 2 }));
++    try std.testing.expectEqual(@as(?[2]usize, null), try vn.arrangement("patch_embed.proj.weight", original, vc.out_hidden));
++    try std.testing.expectEqual(@as(?[2]usize, .{ 392, 3 }), try vn.arrangement("patch_embed.proj.weight", &patch_last, vc.out_hidden));
++    try std.testing.expectEqual(@as(?[2]usize, .{ vc.hidden, 4 }), try vn.arrangement("downsample.weight", &.{ vc.out_hidden, vc.hidden, 2, 2 }, vc.out_hidden));
++    try std.testing.expectEqual(@as(?[2]usize, null), try vn.arrangement("downsample.weight", &down_last, vc.out_hidden));
++    try std.testing.expectEqual(@as(?[2]usize, null), try vn.arrangement("blocks.0.attn.qkv.weight", &.{ 1, 2 }, vc.out_hidden));
++    try std.testing.expectEqual(@as(?[2]usize, null), try vn.arrangement("blocks.0.attn.qkv.weight_scale", &.{ 1, 2 }, vc.out_hidden));
++    try std.testing.expectError(error.BadVisionShape, vn.arrangement("patch_embed.proj.weight", &.{ vc.hidden, 3, 14, 14, 2 }, vc.out_hidden));
++    try std.testing.expectError(error.BadVisionShape, vn.arrangement("downsample.weight", &.{ vc.out_hidden, 2, vc.hidden, 2 }, vc.out_hidden));
++    // GLM-5.4's merge is 6,144 wide, and neither model takes the other's
++    const wide = [_]usize{ vc.loop_out_hidden, vc.hidden, 2, 2 };
++    try std.testing.expectEqual(@as(?[2]usize, .{ vc.hidden, 4 }), try vn.arrangement("downsample.weight", &wide, vc.loop_out_hidden));
++    try std.testing.expectError(error.BadVisionShape, vn.arrangement("downsample.weight", &wide, vc.out_hidden));
++    try std.testing.expectError(error.BadVisionShape, vn.arrangement("downsample.weight", &.{ vc.out_hidden, vc.hidden, 2, 2 }, vc.loop_out_hidden));
+ }
+ 
+ test "GLM vision names: a tower under both prefixes refuses" {
+diff --git a/zig/tests/cuda/glm_vision_tests.zig b/zig/tests/cuda/glm_vision_tests.zig
+index 31cf67466..b99a4a2dd 100644
+--- a/zig/tests/cuda/glm_vision_tests.zig
++++ b/zig/tests/cuda/glm_vision_tests.zig
+@@ -67,9 +67,9 @@ pub fn run(gpu: Gpu, model: []const u8, case: []const u8, bf16_case: []const u8,
+     defer lane.unload();
+     var prompt = try cuda.nvfp4.Prompt.load(gpu.d);
+     defer prompt.unload();
+-    var t = try glm.vision.Tower.load(a, gpu.io, gpu.d, model, .{ .lane = &lane, .nvfp4_prompt = &prompt });
++    var t = try glm.vision.Tower.load(a, gpu.io, gpu.d, model, .{ .lane = &lane, .nvfp4_prompt = &prompt }, &c);
+     defer t.deinit();
+-    var out = try cuda.DeviceBuffer.alloc(gpu.d, @as(usize, p.tokens) * glm.vision_config.out_hidden * 2);
++    var out = try cuda.DeviceBuffer.alloc(gpu.d, @as(usize, p.tokens) * c.out * 2);
+     defer out.free();
+     const grid = [3]i64{ 1, p.gh, p.gw };
+     { // where the stream parts from the reference's: after the embedding, then each block
+@@ -94,7 +94,7 @@ pub fn run(gpu: Gpu, model: []const u8, case: []const u8, bf16_case: []const u8,
+     }
+     for ([_][]const f32{ want_patches, p.pixels }, [_][]const u8{ "the reference's patches", "its own patches" }) |patches, what| {
+         try t.encode(&ru, patches, grid, out.ptr);
+-        const raw = try a.alloc(u16, @as(usize, p.tokens) * glm.vision_config.out_hidden);
++        const raw = try a.alloc(u16, @as(usize, p.tokens) * c.out);
+         defer a.free(raw);
+         try out.download(0, std.mem.sliceAsBytes(raw));
+         const got = try a.alloc(f32, raw.len);
+-- 
+2.53.0
+

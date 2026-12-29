@@ -1,0 +1,1014 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:21:44 +1100
+Subject: [PATCH] glm: draft with DFlash2 on GLM-5.4
+
+The drafter reads the model at five passes of the unrolled loop, the
+first after its gate. Its kernels compile a second time at GLM-5.4's
+sizes; GLM-5.3-Flash's machine code does not change.
+---
+ zig/build/cuda_kernels.zig                 |   1 +
+ zig/glm_dflash_host.zig                    |  31 ++++--
+ zig/glm_prompt_host.zig                    |  19 ++--
+ zig/kernels/cuda/glm_dflash.cu             | 108 +++++++++++----------
+ zig/src/core/contract/glm_cuda_records.zig |  12 +++
+ zig/src/cuda/kernels.zig                   |   1 +
+ zig/src/families/glm/cuda_loop.zig         |  28 +++---
+ zig/src/families/glm/cuda_native_loop.zig  |   2 +-
+ zig/src/families/glm/cuda_taps.zig         |  17 ++--
+ zig/src/families/glm/cuda_taps_tp_test.zig |   6 +-
+ zig/src/families/glm/dflash.zig            |  55 ++++++++---
+ zig/src/families/glm/dflash_block.zig      |  30 +++---
+ zig/src/families/glm/dflash_load.zig       | 103 ++++++++++++++------
+ zig/src/native/cuda_open_refusal_test.zig  |   4 +-
+ zig/tests/cuda/contract_limits.zig         |   2 +-
+ 15 files changed, 271 insertions(+), 148 deletions(-)
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 6f5577847..9b45390ad 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -291,6 +291,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "glm_vision", .flags = &.{"-O3"} }, // ours: GLM's image tower steps around cuBLASLt (norms, rotary, softmax, merger)
+     .{ .name = "glm_mm", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: GLM's bf16 linears on tensor cores, weights tiled at load, row-stable
+     .{ .name = "glm_dflash", .flags = &.{"-O3"} }, // the DFlash2 block drafter
++    .{ .name = "glm_loop_dflash", .flags = &.{ "-O3", "-DGLM_LOOP_DRAFTER" }, .src = "glm_dflash" }, // the same at GLM-5.4's sizes
+     .{ .name = "torch_argmax", .src = "torch_ops/argmax", .flags = torch_ops },
+     .{ .name = "torch_topk", .src = "torch_ops/topk", .flags = torch_ops },
+     .{ .name = "torch_pointwise", .src = "torch_ops/pointwise", .flags = torch_ops },
+diff --git a/zig/glm_dflash_host.zig b/zig/glm_dflash_host.zig
+index 84a41822d..18011cbfd 100644
+--- a/zig/glm_dflash_host.zig
++++ b/zig/glm_dflash_host.zig
+@@ -17,21 +17,35 @@ test "glm dflash: gather and read fit for every supported rank count" {
+ test "glm dflash: the raw scratch holds every 4-bit linear's words, scales and biases at every rank count" {
+     const df = glm.dflash;
+     var short: usize = 0;
+-    for (1..17) |world| for ([_]bool{ false, true }) |wide| {
++    for ([_]df.Shape{ df.flash, df.loop }) |s| for (1..17) |world| for ([_]bool{ false, true }) |wide| {
+         const ff = df.mlpSplit(world, wide).ff;
+         // dflash_load's 4-bit linears, rows by columns: qkv, kv, o, gate and up, the kernel projections, fc
+-        const linears = [_][2]usize{ .{ df.QKV, df.D }, .{ 2 * df.KVW, df.D }, .{ df.D, df.D }, .{ 2 * ff, df.D }, .{ df.KVW, df.D }, .{ df.D, 5 * df.D } };
++        const linears = [_][2]usize{ .{ s.qkv(), s.d }, .{ 2 * s.kvw, s.d }, .{ s.d, s.d }, .{ 2 * ff, s.d }, .{ s.dyn(), s.d }, .{ s.d, 5 * s.d } };
+         for (linears) |shape| {
+             const nk = shape[0] * shape[1];
+             const need = std.mem.alignForward(usize, nk / 2, 256) + std.mem.alignForward(usize, nk / 32, 256) + nk / 32;
+-            if (need <= df.rawBytes(4, world, wide)) continue;
+-            std.debug.print("world {d}: a {d}x{d} linear needs {d} raw bytes, the scratch has {d}\n", .{ world, shape[0], shape[1], need, df.rawBytes(4, world, wide) });
++            if (need <= df.rawBytes(s, 4, world, wide)) continue;
++            std.debug.print("world {d}: a {d}x{d} linear needs {d} raw bytes, the scratch has {d}\n", .{ world, shape[0], shape[1], need, df.rawBytes(s, 4, world, wide) });
+             short += 1;
+         }
+     };
+     try t.expectEqual(@as(usize, 0), short);
+ }
+ 
++test "glm dflash: each release's sizes agree with the constants, its heads and the ring both share" {
++    const df = glm.dflash;
++    try t.expectEqual(df.TAP_ROW, df.flash.tapRow());
++    try t.expectEqual(df.QKV, df.flash.qkv());
++    try t.expectEqual(@as(usize, 1024), df.flash.dyn());
++    try t.expectEqual(@as(usize, 1536), df.loop.dyn());
++    for ([_]df.Shape{ df.flash, df.loop }) |s| {
++        try t.expectEqual(s.d, s.qh * s.hd);
++        try t.expect(s.qh % (s.kvw / s.hd) == 0 and s.d % 1024 == 0);
++        try t.expectApproxEqRel(@as(f64, 1) / @sqrt(@as(f64, @floatFromInt(s.hd))), s.scale, 1e-7);
++        try t.expect(df.LAYERS * 2 * @as(u64, @intCast(df.WIN)) * s.kvw * 2 <= df.ring_bytes);
++    }
++}
++
+ test "glm dflash: the MLP splits at two ranks as on main; three or more only with TF_ROCE=1" {
+     const df = glm.dflash;
+     const whole: df.MlpSplit = .{ .split = false, .ff = df.FF };
+@@ -114,13 +128,14 @@ test "glm dflash: either book read failure releases its allocated storage" {
+ test "glm dflash: every loaded symbol has a measured launch record" {
+     inline for (@typeInfo(glm.dflash.Kernels).@"struct".field_names) |name| {
+         const symbol = "df_" ++ name;
+-        var found = false;
++        var found: [2]bool = @splat(false); // Flash's image, then GLM-5.4's
+         for (registry.all_cuda) |r| if (std.mem.eql(u8, symbol, r.launch.symbol)) {
+-            found = true;
+-            try t.expectEqualStrings("glm_dflash", r.launch.image);
++            const own = std.mem.eql(u8, "glm_loop_dflash", r.launch.image);
++            if (!own) try t.expectEqualStrings("glm_dflash", r.launch.image);
++            found[@intFromBool(own)] = true;
+             for (r.usage) |u| try t.expect(u.regs > 0);
+         };
+-        try t.expect(found);
++        try t.expectEqual([2]bool{ true, true }, found);
+     }
+ }
+ 
+diff --git a/zig/glm_prompt_host.zig b/zig/glm_prompt_host.zig
+index 201e7d615..d829a8251 100644
+--- a/zig/glm_prompt_host.zig
++++ b/zig/glm_prompt_host.zig
+@@ -108,6 +108,7 @@ const engine = struct {
+     pub const Drafter = struct {
+         taps_prefill: u64 = 0,
+         tap_rows: usize = glm.dflash.MAX_CTX,
++        tap_row: usize = glm.dflash.TAP_ROW,
+         states: [32]Slot = @splat(.{}),
+         const Slot = struct { ring: ?struct { ptr: u64 } = null };
+         pub fn taps(dr: *Drafter, _: bool) fw.Taps {
+@@ -227,32 +228,32 @@ test "GLM prompt workflow: DFlash context equals ordinary ingest at own offsets
+ test "GLM prompt workflow: context window cut preserves sequence positions independently of tap offsets" {
+     const dr = glm.dflash;
+     const C = dr.MAX_CTX;
+-    const run = (try dr.promptRun(1000, 2000, 2048, 2048, 5000, 0, C)).?;
++    const run = (try dr.promptRun(1000, 2000, 2048, 2048, 5000, 0, C, dr.TAP_ROW)).?;
+     try t.expectEqual(@as(i64, 2952), run.pos0);
+     try t.expectEqual(@as(usize, 1144), run.n);
+     try t.expectEqual(@as(u64, 2000 + 904 * dr.TAP_ROW), run.taps);
+-    const shifted = (try dr.promptRun(1000, 2000, 0, 5, 5, 11, C)).?;
++    const shifted = (try dr.promptRun(1000, 2000, 0, 5, 5, 11, C, dr.TAP_ROW)).?;
+     try t.expectEqual(@as(i64, 0), shifted.pos0);
+     try t.expectEqual(@as(u64, 2000 + 11 * dr.TAP_ROW), shifted.taps);
+-    try t.expectEqual(@as(?dr.Run, null), try dr.promptRun(1000, 2000, 0, 2048, 5000, 0, C));
+-    try t.expectError(error.BadPromptContext, dr.promptRun(0, 0, 9, 2, 10, 0, C));
+-    try t.expectError(error.DrafterContextTooWide, dr.promptRun(0, 0, 0, 5, 5, 2044, C));
++    try t.expectEqual(@as(?dr.Run, null), try dr.promptRun(1000, 2000, 0, 2048, 5000, 0, C, dr.TAP_ROW));
++    try t.expectError(error.BadPromptContext, dr.promptRun(0, 0, 9, 2, 10, 0, C, dr.TAP_ROW));
++    try t.expectError(error.DrafterContextTooWide, dr.promptRun(0, 0, 0, 5, 5, 2044, C, dr.TAP_ROW));
+ }
+ test "GLM prompt workflow: a solo pass's taps fit the drafter's buffer and an ingest keeps only the window's rows" {
+     const dr = glm.dflash;
+     const solo = 2 * dr.MAX_CTX; // TF_GLM_CHUNK_SOLO=4096's prompt buffers
+     try t.expectEqual(@as(usize, dr.MAX_CTX), dr.tapRows(dr.MAX_CTX));
+     try t.expectEqual(solo, dr.tapRows(solo));
+-    try t.expectError(error.DrafterContextTooWide, dr.promptRun(1000, 2000, 0, solo, solo, 0, dr.MAX_CTX));
++    try t.expectError(error.DrafterContextTooWide, dr.promptRun(1000, 2000, 0, solo, solo, 0, dr.MAX_CTX, dr.TAP_ROW));
+     // a solo pass to the prompt's end: its last window, the second chunk's rows
+-    const last = (try dr.promptRun(1000, 2000, 0, solo, solo, 0, dr.tapRows(solo))).?;
++    const last = (try dr.promptRun(1000, 2000, 0, solo, solo, 0, dr.tapRows(solo), dr.TAP_ROW)).?;
+     try t.expectEqual(@as(usize, dr.MAX_CTX), last.n);
+     try t.expectEqual(@as(i64, 2048), last.pos0);
+     try t.expectEqual(@as(u64, 2000 + 2048 * dr.TAP_ROW), last.taps);
+     // the window across two passes: a solo pass ending before the prompt does, then the rest
+     const len: usize = 10_000;
+-    const first = (try dr.promptRun(1000, 2000, solo, solo, len, 0, solo)).?;
+-    const rest = (try dr.promptRun(1000, 2000, 2 * solo, len - 2 * solo, len, 0, solo)).?;
++    const first = (try dr.promptRun(1000, 2000, solo, solo, len, 0, solo, dr.TAP_ROW)).?;
++    const rest = (try dr.promptRun(1000, 2000, 2 * solo, len - 2 * solo, len, 0, solo, dr.TAP_ROW)).?;
+     try t.expectEqual(@as(usize, @intCast(dr.WIN)), first.n + rest.n);
+     try t.expectEqual(@as(i64, @intCast(len)) - dr.WIN, first.pos0);
+     try t.expectEqual(first.pos0 + @as(i64, @intCast(first.n)), rest.pos0);
+diff --git a/zig/kernels/cuda/glm_dflash.cu b/zig/kernels/cuda/glm_dflash.cu
+index 3d06def9e..164a127c5 100644
+--- a/zig/kernels/cuda/glm_dflash.cu
++++ b/zig/kernels/cuda/glm_dflash.cu
+@@ -5,11 +5,15 @@
+ #include "glm_pdl.cuh"
+ 
+ namespace {
+-constexpr int D = 4096;
+-constexpr int HD = 128;
+-constexpr int KVH = 8;
+-constexpr int QH = 32;
+-constexpr int KVW = KVH * HD;  // 1024
++#ifdef GLM_LOOP_DRAFTER  // GLM-5.4's drafter: a residual of one stream
++constexpr int D = 6144, HD = 64, KVH = 12, QH = 96, STREAMS = 1;
++#else
++constexpr int D = 4096, HD = 128, KVH = 8, QH = 32, STREAMS = 4;
++#endif
++constexpr int KVW = KVH * HD;
++constexpr int HALF = HD / 2;    // rotate-half's pairs: a thread each
++constexpr int HG = QH / KVH;    // query heads a key head serves
++constexpr int LD = HD / 32;     // dims of a head a lane holds
+ constexpr int WIN = 2048;      // the sliding window (and the ring's slots)
+ constexpr int BLOCK = 8;
+ constexpr int GROUP = 16;  // channels sharing one dynamic tap weight
+@@ -25,24 +29,24 @@ __device__ __forceinline__ __nv_bfloat16* ringK(uint64_t base, int layer) {
+ }
+ __device__ __forceinline__ __nv_bfloat16* ringV(uint64_t base, int layer) { return ringK(base, layer) + (long long)WIN * KVW; }
+ 
+-// Qwen3's per-head RMSNorm then rotate-half RoPE of one head (64 threads: dims d and d + 64), in place or to out.
++// Qwen3's per-head RMSNorm then rotate-half RoPE of one head (HALF threads: dims d and d + HALF), in place or to out.
+ __device__ __forceinline__ void normRope(const __nv_bfloat16* x, const __nv_bfloat16* w, float eps, long long pos, float theta,
+                                          __nv_bfloat16* out, float* red) {
+-    const int d = threadIdx.x;  // 0..63
+-    const float a = bf(x[d]), b = bf(x[d + 64]);
++    const int d = threadIdx.x;  // 0..HALF - 1
++    const float a = bf(x[d]), b = bf(x[d + HALF]);
+     float s = a * a + b * b;
+     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+     if ((d & 31) == 0) red[d >> 5] = s;
+     __syncthreads();
+-    const float rinv = rsqrtf((red[0] + red[1]) / HD + eps);
++    const float rinv = rsqrtf((HALF > 32 ? red[0] + red[1] : red[0]) / HD + eps);
+     __syncthreads();
+     const float na = bf(tobf(bf(w[d]) * bf(tobf(a * rinv))));
+-    const float nb = bf(tobf(bf(w[d + 64]) * bf(tobf(b * rinv))));
++    const float nb = bf(tobf(bf(w[d + HALF]) * bf(tobf(b * rinv))));
+     const float inv = powf(theta, -(float)(2 * d) / HD);
+     const float ang = (float)pos * inv;
+     const float c = cosf(ang), sn = sinf(ang);
+     out[d] = tobf(na * c - nb * sn);
+-    out[d + 64] = tobf(nb * c + na * sn);
++    out[d + HALF] = tobf(nb * c + na * sn);
+ }
+ }  // namespace
+ 
+@@ -50,10 +54,10 @@ __device__ __forceinline__ void normRope(const __nv_bfloat16* x, const __nv_bflo
+ extern "C" __global__ void df_tap(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out, int slot, int mode) {
+     glm_pdl::enter();
+     const int r = blockIdx.x;
+-    const __nv_bfloat16* xr = x + (long long)r * 4 * D;
++    const __nv_bfloat16* xr = x + (long long)r * STREAMS * D;
+     __nv_bfloat16* o = out + (long long)r * 5 * D + (long long)slot * D;
+     for (int d = blockIdx.y * 1024 + threadIdx.x; d < (blockIdx.y + 1) * 1024; d += blockDim.x) {
+-        if (mode == 1) {
++        if (STREAMS == 1 || mode == 1) {
+             o[d] = xr[d];
+             continue;
+         }
+@@ -78,7 +82,7 @@ extern "C" __global__ void df_block_qkv(const __nv_bfloat16* __restrict__ qkv, i
+         const __nv_bfloat16* v = row + QH * HD + KVW + kh * HD;
+         __nv_bfloat16* vo = vb + (long long)r * KVW + kh * HD;
+         vo[threadIdx.x] = v[threadIdx.x];
+-        vo[threadIdx.x + 64] = v[threadIdx.x + 64];
++        vo[threadIdx.x + HALF] = v[threadIdx.x + HALF];
+     }
+ }
+ 
+@@ -95,7 +99,7 @@ extern "C" __global__ void df_ctx_kv(const __nv_bfloat16* __restrict__ kv, const
+     normRope(row + kh * HD, kn, eps, p, theta, ringK(rings[r], layer) + (long long)slot * KVW + kh * HD, red);
+     __nv_bfloat16* vo = ringV(rings[r], layer) + (long long)slot * KVW + kh * HD;
+     vo[threadIdx.x] = row[KVW + kh * HD + threadIdx.x];
+-    vo[threadIdx.x + 64] = row[KVW + kh * HD + threadIdx.x + 64];
++    vo[threadIdx.x + HALF] = row[KVW + kh * HD + threadIdx.x + HALF];
+ }
+ 
+ // Two-tap dynamic causal conv over a block: y[t] = sum_o (base[o] + dyn[t][o][c / 16]) * z[t - o]; add or store.
+@@ -138,13 +142,13 @@ extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q
+     long long lo = p - (WIN - 1);
+     if (lo < froms[s]) lo = froms[s];
+     if (lo < 0) lo = 0;
+-    float qv[4][4], m[4], l[4], acc[4][4];
+-    for (int h = 0; h < 4; ++h) {
+-        const __nv_bfloat16* qh = q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4;
+-        for (int i = 0; i < 4; ++i) qv[h][i] = bf(qh[i]) * scale;
++    float qv[HG][LD], m[HG], l[HG], acc[HG][LD];
++    for (int h = 0; h < HG; ++h) {
++        const __nv_bfloat16* qh = q + (long long)r * QH * HD + (kh * HG + h) * HD + lane * LD;
++        for (int i = 0; i < LD; ++i) qv[h][i] = bf(qh[i]) * scale;
+         m[h] = -INFINITY;
+         l[h] = 0.f;
+-        for (int i = 0; i < 4; ++i) acc[h][i] = 0.f;
++        for (int i = 0; i < LD; ++i) acc[h][i] = 0.f;
+     }
+     const __nv_bfloat16* K = ringK(rings[s], layer);
+     const __nv_bfloat16* V = ringV(rings[s], layer);
+@@ -153,32 +157,33 @@ extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q
+         const __nv_bfloat16 *kr, *vr;
+         if (n < n_ctx) {
+             const int slot = (int)((lo + n) % WIN);
+-            kr = K + (long long)slot * KVW + kh * HD + lane * 4;
+-            vr = V + (long long)slot * KVW + kh * HD + lane * 4;
++            kr = K + (long long)slot * KVW + kh * HD + lane * LD;
++            vr = V + (long long)slot * KVW + kh * HD + lane * LD;
+         } else {
+             const long long rb = (long long)s * BLOCK + (n - n_ctx);
+-            kr = kb + rb * KVW + kh * HD + lane * 4;
+-            vr = vb + rb * KVW + kh * HD + lane * 4;
++            kr = kb + rb * KVW + kh * HD + lane * LD;
++            vr = vb + rb * KVW + kh * HD + lane * LD;
+         }
+-        float kf[4], vf[4];
+-        for (int i = 0; i < 4; ++i) {
++        float kf[LD], vf[LD];
++        for (int i = 0; i < LD; ++i) {
+             kf[i] = bf(kr[i]);
+             vf[i] = bf(vr[i]);
+         }
+-        for (int h = 0; h < 4; ++h) {
+-            float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];
++        for (int h = 0; h < HG; ++h) {
++            float d = qv[h][0] * kf[0];
++            for (int i = 1; i < LD; ++i) d += qv[h][i] * kf[i];
+             for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
+             const float mn = fmaxf(m[h], d);
+             const float corr = __expf(m[h] - mn), pe = __expf(d - mn);
+             l[h] = l[h] * corr + pe;
+-            for (int i = 0; i < 4; ++i) acc[h][i] = acc[h][i] * corr + pe * vf[i];
++            for (int i = 0; i < LD; ++i) acc[h][i] = acc[h][i] * corr + pe * vf[i];
+             m[h] = mn;
+         }
+     }
+-    for (int h = 0; h < 4; ++h) {
+-        __nv_bfloat16* oh = o + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4;
++    for (int h = 0; h < HG; ++h) {
++        __nv_bfloat16* oh = o + (long long)r * QH * HD + (kh * HG + h) * HD + lane * LD;
+         const float inv = 1.0f / l[h];
+-        for (int i = 0; i < 4; ++i) oh[i] = tobf(acc[h][i] * inv);
++        for (int i = 0; i < LD; ++i) oh[i] = tobf(acc[h][i] * inv);
+     }
+ }
+ 
+@@ -198,13 +203,13 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+     const long long n_ctx = start > lo ? start - lo : 0;
+     const long long T = n_ctx + BLOCK, L = (T + CH - 1) / CH;
+     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+-    float qv[4][4], m[4], l[4], acc[4][4];
+-    for (int h = 0; h < 4; ++h) {
+-        const __nv_bfloat16* qh = q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4;
+-        for (int i = 0; i < 4; ++i) qv[h][i] = bf(qh[i]) * scale;
++    float qv[HG][LD], m[HG], l[HG], acc[HG][LD];
++    for (int h = 0; h < HG; ++h) {
++        const __nv_bfloat16* qh = q + (long long)r * QH * HD + (kh * HG + h) * HD + lane * LD;
++        for (int i = 0; i < LD; ++i) qv[h][i] = bf(qh[i]) * scale;
+         m[h] = -INFINITY;
+         l[h] = 0.f;
+-        for (int i = 0; i < 4; ++i) acc[h][i] = 0.f;
++        for (int i = 0; i < LD; ++i) acc[h][i] = 0.f;
+     }
+     const __nv_bfloat16* K = ringK(rings[s], layer);
+     const __nv_bfloat16* V = ringV(rings[s], layer);
+@@ -212,32 +217,33 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+         const __nv_bfloat16 *kr, *vr;
+         if (n < n_ctx) {
+             const int slot = (int)((lo + n) % WIN);
+-            kr = K + (long long)slot * KVW + kh * HD + lane * 4;
+-            vr = V + (long long)slot * KVW + kh * HD + lane * 4;
++            kr = K + (long long)slot * KVW + kh * HD + lane * LD;
++            vr = V + (long long)slot * KVW + kh * HD + lane * LD;
+         } else {
+             const long long rb = (long long)s * BLOCK + (n - n_ctx);
+-            kr = kb + rb * KVW + kh * HD + lane * 4;
+-            vr = vb + rb * KVW + kh * HD + lane * 4;
++            kr = kb + rb * KVW + kh * HD + lane * LD;
++            vr = vb + rb * KVW + kh * HD + lane * LD;
+         }
+-        float kf[4], vf[4];
+-        for (int i = 0; i < 4; ++i) {
++        float kf[LD], vf[LD];
++        for (int i = 0; i < LD; ++i) {
+             kf[i] = bf(kr[i]);
+             vf[i] = bf(vr[i]);
+         }
+-        for (int h = 0; h < 4; ++h) {
+-            float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];
++        for (int h = 0; h < HG; ++h) {
++            float d = qv[h][0] * kf[0];
++            for (int i = 1; i < LD; ++i) d += qv[h][i] * kf[i];
+             for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
+             const float mn = fmaxf(m[h], d);
+             const float corr = __expf(m[h] - mn), pe = __expf(d - mn);
+             l[h] = l[h] * corr + pe;
+-            for (int i = 0; i < 4; ++i) acc[h][i] = acc[h][i] * corr + pe * vf[i];
++            for (int i = 0; i < LD; ++i) acc[h][i] = acc[h][i] * corr + pe * vf[i];
+             m[h] = mn;
+         }
+     }
+-    for (int h = 0; h < 4; ++h) {
+-        const long long at = ((long long)r * QH + kh * 4 + h) * CH + c;
+-        float* pa = pacc + at * HD + lane * 4;
+-        for (int i = 0; i < 4; ++i) pa[i] = acc[h][i];
++    for (int h = 0; h < HG; ++h) {
++        const long long at = ((long long)r * QH + kh * HG + h) * CH + c;
++        float* pa = pacc + at * HD + lane * LD;
++        for (int i = 0; i < LD; ++i) pa[i] = acc[h][i];
+         if (lane == 0) {
+             pm[at] = m[h];   // -inf with l = 0 for a chunk past the row's keys: the merge weighs it 0
+             pl[at] = l[h];
+@@ -245,7 +251,7 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+     }
+ }
+ 
+-// The chunks' partials of row r, head h into o[r][h] (bf16). grid (R, QH), 128 threads (a thread a dim).
++// The chunks' partials of row r, head h into o[r][h] (bf16). grid (R, QH), HD threads (a thread a dim).
+ extern "C" __global__ void df_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
+                                          __nv_bfloat16* __restrict__ o) {
+     glm_pdl::enter();
+diff --git a/zig/src/core/contract/glm_cuda_records.zig b/zig/src/core/contract/glm_cuda_records.zig
+index c586a1f09..4be7f9b45 100644
+--- a/zig/src/core/contract/glm_cuda_records.zig
++++ b/zig/src/core/contract/glm_cuda_records.zig
+@@ -39,6 +39,18 @@ pub const cuda = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "df_top16_part", .symbol = "df_top16_part", .image = "glm_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 32, .static = 32864, .bound = 256 }, .{ .regs = 32, .static = 32864, .bound = 256 }, .{ .regs = 32, .static = 32864, .bound = 256 }, .{ .regs = 30, .static = 32864, .bound = 256 }, .{ .regs = 30, .static = 32864, .bound = 256 } } },
+     .{ .launch = .{ .name = "df_top16_merge", .symbol = "df_top16_merge", .image = "glm_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 23, .static = 8416, .bound = 256 }, .{ .regs = 23, .static = 8416, .bound = 256 }, .{ .regs = 23, .static = 8416, .bound = 256 }, .{ .regs = 23, .static = 8416, .bound = 256 }, .{ .regs = 23, .static = 8416, .bound = 256 } } },
+     .{ .launch = .{ .name = "df_gsum", .symbol = "df_gsum", .image = "glm_dflash", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 30, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 } } },
++    // GLM-5.4's drafter: the same source at its sizes (GLM_LOOP_DRAFTER)
++    .{ .launch = .{ .name = "glm_loop_dflash df_tap", .symbol = "df_tap", .image = "glm_loop_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 16, .static = 0, .bound = 0 }, .{ .regs = 16, .static = 0, .bound = 0 }, .{ .regs = 16, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 0, .bound = 0 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_block_qkv", .symbol = "df_block_qkv", .image = "glm_loop_dflash", .threads = 32, .min_sm = 80 }, .usage = .{ .{ .regs = 29, .static = 8, .bound = 0 }, .{ .regs = 28, .static = 8, .bound = 0 }, .{ .regs = 28, .static = 8, .bound = 0 }, .{ .regs = 27, .static = 8, .bound = 0 }, .{ .regs = 27, .static = 8, .bound = 0 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_ctx_kv", .symbol = "df_ctx_kv", .image = "glm_loop_dflash", .threads = 32, .min_sm = 80 }, .usage = .{ .{ .regs = 32, .static = 8, .bound = 0 }, .{ .regs = 30, .static = 8, .bound = 0 }, .{ .regs = 30, .static = 8, .bound = 0 }, .{ .regs = 32, .static = 8, .bound = 0 }, .{ .regs = 32, .static = 8, .bound = 0 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_conv", .symbol = "df_conv", .image = "glm_loop_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 24, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 0 }, .{ .regs = 24, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_swiglu", .symbol = "df_swiglu", .image = "glm_loop_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 22, .static = 0, .bound = 0 }, .{ .regs = 22, .static = 0, .bound = 0 }, .{ .regs = 22, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 0, .bound = 0 }, .{ .regs = 32, .static = 0, .bound = 0 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_attn_part", .symbol = "df_attn_part", .image = "glm_loop_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 80, .static = 0, .bound = 256 }, .{ .regs = 80, .static = 0, .bound = 256 }, .{ .regs = 80, .static = 0, .bound = 256 }, .{ .regs = 86, .static = 0, .bound = 256 }, .{ .regs = 86, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_attn_merge", .symbol = "df_attn_merge", .image = "glm_loop_dflash", .threads = 64, .min_sm = 80 }, .usage = .{ .{ .regs = 39, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_sumn", .symbol = "df_sumn", .image = "glm_loop_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_top16_part", .symbol = "df_top16_part", .image = "glm_loop_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 32, .static = 32864, .bound = 256 }, .{ .regs = 32, .static = 32864, .bound = 256 }, .{ .regs = 32, .static = 32864, .bound = 256 }, .{ .regs = 30, .static = 32864, .bound = 256 }, .{ .regs = 30, .static = 32864, .bound = 256 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_top16_merge", .symbol = "df_top16_merge", .image = "glm_loop_dflash", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 23, .static = 8416, .bound = 256 }, .{ .regs = 23, .static = 8416, .bound = 256 }, .{ .regs = 23, .static = 8416, .bound = 256 }, .{ .regs = 23, .static = 8416, .bound = 256 }, .{ .regs = 23, .static = 8416, .bound = 256 } } },
++    .{ .launch = .{ .name = "glm_loop_dflash df_gsum", .symbol = "df_gsum", .image = "glm_loop_dflash", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 30, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 }, .{ .regs = 38, .static = 0, .bound = 0 } } },
+     .{ .launch = .{ .name = "glm_glue tf_glm_rmsnorm_4096_f32w", .symbol = "tf_glm_rmsnorm_4096_f32w", .image = "glm_glue", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 44, .static = 32, .bound = 256 }, .{ .regs = 44, .static = 32, .bound = 256 }, .{ .regs = 44, .static = 32, .bound = 256 }, .{ .regs = 40, .static = 32, .bound = 256 }, .{ .regs = 40, .static = 32, .bound = 256 } } },
+     .{ .launch = .{ .name = "glm_glue tf_glm_hc_finish_f32w", .symbol = "tf_glm_hc_finish_f32w", .image = "glm_glue", .threads = 256, .min_sm = 80 }, .usage = .{ .{ .regs = 80, .static = 48, .bound = 256 }, .{ .regs = 78, .static = 48, .bound = 256 }, .{ .regs = 78, .static = 48, .bound = 256 }, .{ .regs = 80, .static = 48, .bound = 256 }, .{ .regs = 80, .static = 48, .bound = 256 } } },
+     .{ .launch = .{ .name = "glm_glue tf_glm_lat_write", .symbol = "tf_glm_lat_write", .image = "glm_glue", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 13, .static = 0, .bound = 0 }, .{ .regs = 13, .static = 0, .bound = 0 }, .{ .regs = 13, .static = 0, .bound = 0 }, .{ .regs = 36, .static = 0, .bound = 0 }, .{ .regs = 36, .static = 0, .bound = 0 } } },
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 9bb6bb82a..cd2647714 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -172,6 +172,7 @@ pub const glm_quant: []const u8 = if (available) &Blob("fatbin_glm_quant").bytes
+ pub const glm_vision: []const u8 = if (available) &Blob("fatbin_glm_vision").bytes else &.{};
+ pub const glm_mm: []const u8 = if (available) &Blob("fatbin_glm_mm").bytes else &.{};
+ pub const glm_dflash: []const u8 = if (available) &Blob("fatbin_glm_dflash").bytes else &.{};
++pub const glm_loop_dflash: []const u8 = if (available) &Blob("fatbin_glm_loop_dflash").bytes else &.{};
+ pub const glm_kda: []const u8 = if (available) &Blob("fatbin_glm_kda").bytes else &.{};
+ pub const exl3_linear: []const u8 = if (available) &Blob("fatbin_exl3_linear").bytes else &.{};
+ pub const exl3_experts: []const u8 = if (available) &Blob("fatbin_exl3_experts").bytes else &.{};
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+index 40b23afa7..c4242fbb4 100644
+--- a/zig/src/families/glm/cuda_loop.zig
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -27,7 +27,7 @@ fn has(c: *const cfg.Config) bool {
+ pub fn refused(c: *const cfg.Config, layers: usize, o: anytype) !void {
+     if (!has(c)) return;
+     const s = &o.settings;
+-    if (s.pages or s.kv8 or s.solo or s.pair or s.graphs or s.kv_host != 0 or s.kv_split or o.drafter) return error.LoopSetting;
++    if (s.pages or s.kv8 or s.solo or s.pair or s.graphs or s.kv_host != 0 or s.kv_split) return error.LoopSetting;
+     if (s.dense_bits != 16 or s.head_bits != 16) return error.LoopSetting;
+     if (layers != c.layers and layers > c.loop.prelude + c.loop.body) return error.LoopCutShort; // a cut inside the coda
+ }
+@@ -202,6 +202,7 @@ pub fn whole(f: *const fw.Forward, R: usize) !void {
+         if (f.prof) |p| p.mark(f.stream, .gather_b);
+         if (looped and j + 1 == loop.prelude + loop.body) if (layers == c.layers) for (f.ranks) |r|
+             try gate(f, r, cycle, R);
++        if (f.taps) |t| try t.at(f.stream, run, f.ranks[0].b.x, 0, R);
+     }
+     for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
+     if (pf) |p| try p.join(f.stream);
+@@ -297,25 +298,22 @@ test "GLM-5.4 config: each looped layer finds its indexed layer's picks, seven l
+ }
+ 
+ test "GLM-5.4 config: each setting the loop does not carry is refused, weights packed at load too; GLM-5.3 keeps them" {
+-    const O = struct { mtp: bool = false, drafter: bool = false, settings: @import("cuda_ranks.zig").Settings = .{ .pair = false } };
++    const O = struct { settings: @import("cuda_ranks.zig").Settings = .{ .pair = false } };
+     const c: cfg.Config = .{ .layers = 78, .loop = .{ .prelude = 26, .body = 28, .coda = 24 } };
+     const flash: cfg.Config = .{ .layers = 78 };
+     try refused(&c, 78, &O{});
+     try refused(&c, 54, &O{});
+     try std.testing.expectError(error.LoopCutShort, refused(&c, 55, &O{}));
+-    try refused(&c, 78, &O{ .mtp = true });
+-    var each: [11]O = @splat(.{});
+-    each[0].settings.kv_host = 2;
+-    each[1].drafter = true;
+-    each[2].settings.dense_bits = 4;
+-    each[3].settings.head_bits = 8;
+-    each[4].settings.pages = true;
+-    each[5].settings.kv8 = true;
+-    each[6].settings.solo = true;
+-    each[7].settings.pair = true;
+-    each[8].settings.graphs = true;
+-    each[9].settings.kv_host = 1;
+-    each[10].settings.kv_split = true;
++    var each: [9]O = @splat(.{});
++    each[0].settings.dense_bits = 4;
++    each[1].settings.head_bits = 8;
++    each[2].settings.pages = true;
++    each[3].settings.kv8 = true;
++    each[4].settings.solo = true;
++    each[5].settings.pair = true;
++    each[6].settings.graphs = true;
++    each[7].settings.kv_host = 1;
++    each[8].settings.kv_split = true;
+     for (&each) |*o| {
+         try std.testing.expectError(error.LoopSetting, refused(&c, 78, o));
+         try refused(&flash, 78, o);
+diff --git a/zig/src/families/glm/cuda_native_loop.zig b/zig/src/families/glm/cuda_native_loop.zig
+index 9da79c775..20e881e30 100644
+--- a/zig/src/families/glm/cuda_native_loop.zig
++++ b/zig/src/families/glm/cuda_native_loop.zig
+@@ -15,7 +15,7 @@ pub const snap_grid = native.snap_grid;
+ pub const explains_open = native.explains_open;
+ pub const Room = native.Room;
+ pub const Options = native.Options;
+-pub const takes_drafter = false;
++pub const takes_drafter = true;
+ pub const Peer = native.Peer;
+ pub const LoneRun = native.LoneRun;
+ pub const Loaded = native.Loaded;
+diff --git a/zig/src/families/glm/cuda_taps.zig b/zig/src/families/glm/cuda_taps.zig
+index 07b736b97..09f725ed5 100644
+--- a/zig/src/families/glm/cuda_taps.zig
++++ b/zig/src/families/glm/cuda_taps.zig
+@@ -18,16 +18,21 @@ pub fn slot(j: usize) ?i32 {
+ pub const Taps = struct {
+     f: cuda.Function,
+     out: u64,
++    layers: *const [layers.len]usize = &layers, // GLM-5.4: passes over its unrolled loop
++    hidden: usize = hidden,
++    streams: usize = 4, // the residual's
+ 
+-    /// After layer `j` (nothing off the tapped layers): rows lo..lo + n of residual `x` (bf16 [rows][4][hidden]).
++    /// After layer `j` (nothing off the tapped ones): rows lo..lo + n of residual `x` (bf16 [rows][streams][hidden]).
+     pub fn at(t: Taps, s: cuda.Stream, j: usize, x: u64, lo: usize, n: usize) !void {
+-        const k = slot(j) orelse return;
++        const k: i32 = for (t.layers, 0..) |l, i| {
++            if (l == j) break @intCast(i);
++        } else return;
+         if (n == 0) return;
+         var a: cuda.Args = .{};
+-        a.add(x + lo * 4 * hidden * 2);
+-        a.add(t.out + lo * layers.len * hidden * 2);
++        a.add(x + lo * t.streams * t.hidden * 2);
++        a.add(t.out + lo * layers.len * t.hidden * 2);
+         a.add(k);
+-        a.add(@as(i32, 0)); // the mean of the 4 streams (df_tap's mode 0)
+-        try cuda_pdl.launch(t.f, .{ .grid = .{ .x = @intCast(n), .y = hidden / 1024 }, .block = .{ .x = 256 } }, s, &a);
++        a.add(@as(i32, 0)); // the mean of the streams (df_tap's mode 0)
++        try cuda_pdl.launch(t.f, .{ .grid = .{ .x = @intCast(n), .y = @intCast(t.hidden / 1024) }, .block = .{ .x = 256 } }, s, &a);
+     }
+ };
+diff --git a/zig/src/families/glm/cuda_taps_tp_test.zig b/zig/src/families/glm/cuda_taps_tp_test.zig
+index d690fadf3..ed2bc05ad 100644
+--- a/zig/src/families/glm/cuda_taps_tp_test.zig
++++ b/zig/src/families/glm/cuda_taps_tp_test.zig
+@@ -386,8 +386,8 @@ test "GLM prompt taps: keep_from boundary follows dflash.promptRun, one row each
+     const WIN: usize = @intCast(dflash.WIN);
+     const len = WIN + 4;
+     const keep = len - WIN; // the first window row DFlash2 reads
+-    try std.testing.expect((try dflash.promptRun(0, 0, 0, keep, len, 0, dflash.MAX_CTX)) == null);
+-    const run = (try dflash.promptRun(0, 0, 0, keep + 1, len, 3, dflash.MAX_CTX)).?;
++    try std.testing.expect((try dflash.promptRun(0, 0, 0, keep, len, 0, dflash.MAX_CTX, dflash.TAP_ROW)) == null);
++    const run = (try dflash.promptRun(0, 0, 0, keep + 1, len, 3, dflash.MAX_CTX, dflash.TAP_ROW)).?;
+     try std.testing.expectEqual(@as(usize, 1), run.n);
+     try std.testing.expectEqual(@as(i64, @intCast(keep)), run.pos0);
+     try std.testing.expectEqual(@as(u64, (3 + keep) * dflash.TAP_ROW), run.taps);
+@@ -395,7 +395,7 @@ test "GLM prompt taps: keep_from boundary follows dflash.promptRun, one row each
+     for ([_]usize{ 0, 1, keep - 1, keep, keep + 1, WIN }) |rows| {
+         if (rows > len) continue;
+         const skip = rows <= len -| WIN;
+-        const none = (try dflash.promptRun(0, 0, 0, rows, len, 0, dflash.MAX_CTX)) == null;
++        const none = (try dflash.promptRun(0, 0, 0, rows, len, 0, dflash.MAX_CTX, dflash.TAP_ROW)) == null;
+         try std.testing.expectEqual(skip, none);
+     }
+ }
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index 576651979..ec36aea33 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -31,7 +31,39 @@ pub const MAX_CTX: usize = 2048; // context rows one ingest takes (a prompt chun
+ pub const STEP_ROWS: usize = 32; // a verify's tap rows (the shared windows' rows at most)
+ pub const TAP_ROW: usize = taps_mod.layers.len * D * 2; // bytes of one row's taps
+ 
+-/// Device bytes a stream's context ring takes (K and V of every layer).
++/// One release's drafter sizes; the constants above are GLM-5.3-Flash's, and what is not here both share.
++pub const Shape = struct {
++    d: usize = D,
++    kvw: usize = KVW,
++    qh: usize = QH,
++    hd: usize = HD,
++    theta: f32 = THETA,
++    scale: f32 = SCALE,
++    streams: usize = 4,
++    taps: [LAYERS]usize = taps_mod.layers,
++
++    /// The fused q, k and v rows.
++    pub fn qkv(s: Shape) usize {
++        return s.d + 2 * s.kvw;
++    }
++    /// A conv's dynamic weights: two taps of two convs, one a group of 16 channels.
++    pub fn dyn(s: Shape) usize {
++        return 4 * s.d / 16;
++    }
++    /// Bytes of one row's taps.
++    pub fn tapRow(s: Shape) usize {
++        return s.taps.len * s.d * 2;
++    }
++    /// Weights in the largest linear as stored: fc, or gate and up stacked.
++    pub fn largest(s: Shape, ff: usize) usize {
++        return @max(s.taps.len * s.d * s.d, 2 * ff * s.d);
++    }
++};
++pub const flash: Shape = .{};
++/// Inferact/GLM-5.4-DFlash2: its taps are passes over the unrolled loop, the first after the last cycle's gate.
++pub const loop: Shape = .{ .d = 6144, .kvw = 768, .qh = 96, .hd = 64, .theta = 8_000_000, .scale = 0.125, .streams = 1, .taps = .{ 81, 87, 93, 99, 105 } };
++
++/// Device bytes a stream's context ring takes (K and V of every layer; GLM-5.4's needs three quarters of it).
+ pub const ring_bytes: u64 = LAYERS * 2 * @as(u64, @intCast(WIN)) * KVW * 2;
+ 
+ /// taps_prefill's rows: a prompt pass's taps whole (TF_GLM_CHUNK_SOLO: two chunks); an ingest keeps its window's.
+@@ -52,9 +84,8 @@ pub fn mlpSplit(world: usize, wide: bool) MlpSplit {
+ }
+ 
+ /// Device bytes of the loader's raw scratch: a 4-bit linear's words, scales and biases, for the largest at `world`.
+-pub fn rawBytes(bits: u8, world: usize, wide: bool) usize {
+-    const ff = mlpSplit(world, wide).ff; // the MLP width a rank holds, as dflash_load splits it
+-    const nk: usize = @max(5 * D * D, 2 * ff * D); // fc, or gate and up stacked
++pub fn rawBytes(shape: Shape, bits: u8, world: usize, wide: bool) usize {
++    const nk = shape.largest(mlpSplit(world, wide).ff); // the MLP width a rank holds, as dflash_load splits it
+     return if (bits == 4) nk / 2 + 2 * nk / 32 + 1024 else 256;
+ }
+ 
+@@ -105,6 +136,8 @@ pub const Run = struct { ring: u64, taps: u64, n: usize, pos0: i64 };
+ pub const Drafter = struct {
+     checkpoint_digest: [32]u8 = @splat(0), // the loaded artifact, for the window-price cache key
+     bits: u8 = 0, // the loader's actual linear precision
++    shape: Shape = flash,
++    tap_row: usize = TAP_ROW, // the shape's
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+     module: cuda.Module,
+@@ -209,7 +242,7 @@ pub const Drafter = struct {
+ 
+     /// Where a forward's taps go: a prompt chunk's rows or a verify's.
+     pub fn taps(dr: *const Drafter, chunk: bool) taps_mod.Taps {
+-        return .{ .f = dr.k.tap, .out = if (chunk) dr.taps_prefill else dr.taps_step };
++        return .{ .f = dr.k.tap, .out = if (chunk) dr.taps_prefill else dr.taps_step, .layers = &dr.shape.taps, .hidden = dr.shape.d, .streams = dr.shape.streams };
+     }
+ 
+     fn slot(dr: *Drafter, i: u32) !*Slot {
+@@ -251,7 +284,7 @@ pub const Drafter = struct {
+         if (N > MAX_CTX) return error.DrafterContextTooWide;
+         var row: usize = 0;
+         for (runs) |r| {
+-            try block.copy(e, dr.cin + row * TAP_ROW, r.taps, r.n * TAP_ROW);
++            try block.copy(e, dr.cin + row * dr.tap_row, r.taps, r.n * dr.tap_row);
+             for (0..r.n) |j| {
+                 dr.h_cpos[row + j] = r.pos0 + @as(i64, @intCast(j));
+                 dr.h_crings[row + j] = r.ring;
+@@ -278,7 +311,7 @@ pub const Drafter = struct {
+                 dr.lost += 1;
+                 continue;
+             }
+-            runs[nr] = .{ .ring = s.ring.?.ptr, .taps = dr.taps_step + s.v_row0 * TAP_ROW, .n = q.n, .pos0 = s.v_pos0 };
++            runs[nr] = .{ .ring = s.ring.?.ptr, .taps = dr.taps_step + s.v_row0 * dr.tap_row, .n = q.n, .pos0 = s.v_pos0 };
+             nr += 1;
+         }
+         try dr.ingest(e, runs[0..nr]);
+@@ -331,19 +364,19 @@ fn uploadIds(dr: *const Drafter, e: anytype, ids: []const i32) !void {
+     try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(ids));
+ }
+ 
+-/// Prompt context retained in the window; row0 is a tap-buffer offset, not a position; cap is that buffer's rows.
+-pub fn promptRun(ring: u64, taps: u64, start: usize, rows: usize, len: usize, row0: usize, cap: usize) !?Run {
++/// Prompt context kept in the window; row0 is a tap-buffer offset, not a position; cap is its rows, tap_row a row's bytes.
++pub fn promptRun(ring: u64, taps: u64, start: usize, rows: usize, len: usize, row0: usize, cap: usize, tap_row: usize) !?Run {
+     if (start > len or rows > len - start) return error.BadPromptContext;
+     if (rows > cap or row0 > cap - rows) return error.DrafterContextTooWide;
+     const keep_from = len -| @as(usize, @intCast(WIN));
+     if (start + rows <= keep_from) return null;
+     const lo = keep_from -| start;
+-    return .{ .ring = ring, .taps = taps + (row0 + lo) * TAP_ROW, .n = rows - lo, .pos0 = @intCast(start + lo) };
++    return .{ .ring = ring, .taps = taps + (row0 + lo) * tap_row, .n = rows - lo, .pos0 = @intCast(start + lo) };
+ }
+ 
+ pub fn ingestPrompt(dr: anytype, e: anytype, i: u32, start: usize, rows: usize, len: usize, row0: usize) !void {
+     const s = try dr.slot(i);
+-    const run = (try promptRun(s.ring.?.ptr, dr.taps_prefill, start, rows, len, row0, dr.tap_rows)) orelse return;
++    const run = (try promptRun(s.ring.?.ptr, dr.taps_prefill, start, rows, len, row0, dr.tap_rows, dr.tap_row)) orelse return;
+     try dr.ingest(e, &.{run});
+ }
+ 
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index 56e576664..c437c5886 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -7,7 +7,6 @@ const mm = @import("cuda_mm.zig");
+ const q4 = @import("cuda_q4.zig");
+ const df = @import("dflash.zig");
+ const Drafter = df.Drafter;
+-const D = df.D;
+ const BLOCK = df.BLOCK;
+ 
+ fn go(f: cuda.Function, grid: cuda.Dim3, threads: u32, e: anytype, a: *cuda.Args) !void {
+@@ -15,7 +14,7 @@ fn go(f: cuda.Function, grid: cuda.Dim3, threads: u32, e: anytype, a: *cuda.Args
+ }
+ 
+ fn set(e: anytype) glue.Set {
+-    return .{ .glue = &e.m.glue, .mm = if (e.m.tiled) &e.m.mm else null, .packs = e.m.packs };
++    return .{ .glue = &e.m.glue, .mm = if (e.m.tiled) &e.m.mm else null, .packs = e.m.packs, .mul1 = if (e.m.mul1) |*r| r else null };
+ }
+ 
+ /// out[m, n] = x[m, k] . w^T, bf16 out (`wide`: fp32, glm_mm only): 4 bits 16 rows a launch, or glm_mm.
+@@ -82,6 +81,7 @@ fn gather(e: anytype, buf: u64, bytes: usize) !void {
+ 
+ /// `N` context rows (cin, cpos, crings uploaded) through fc, the hidden norm and each layer's k, v into the rings.
+ pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
++    const D = dr.shape.d;
+     try lin(dr, e, dr.cin, dr.fc, dr.c1, N, false);
+     try glue.rmsnorm(set(e), e.stream, dr.c1, D, dr.hnorm, dr.ctx, D, null, df.EPS, N, D);
+     for (dr.layers, 0..) |l, li| {
+@@ -93,12 +93,13 @@ pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
+         a.add(dr.crings);
+         a.add(@as(i32, @intCast(li)));
+         a.add(df.EPS);
+-        a.add(df.THETA);
+-        try go(dr.k.ctx_kv, .{ .x = @intCast(N), .y = 8 }, 64, e, &a);
++        a.add(dr.shape.theta);
++        try go(dr.k.ctx_kv, .{ .x = @intCast(N), .y = @intCast(dr.shape.kvw / dr.shape.hd) }, @intCast(dr.shape.hd / 2), e, &a);
+     }
+ }
+ 
+ fn conv(dr: *const Drafter, e: anytype, z: u64, which: i32, base: u64, out: u64, add: bool, M: usize) !void {
++    const D = dr.shape.d;
+     var a: cuda.Args = .{};
+     a.add(z);
+     a.add(dr.dyn);
+@@ -106,12 +107,17 @@ fn conv(dr: *const Drafter, e: anytype, z: u64, which: i32, base: u64, out: u64,
+     a.add(base);
+     a.add(out);
+     a.add(@as(i32, @intFromBool(add)));
+-    try go(dr.k.conv, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
++    try go(dr.k.conv, .{ .x = @intCast(M), .y = @intCast(D / 1024) }, 256, e, &a);
+ }
+ 
+ /// The block pass for `S` streams (tables uploaded): embed, 5 layers, norm, each rank's 16 best a row, gathered.
+ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+     const M = S * BLOCK;
++    const shape = &dr.shape;
++    const D = shape.d;
++    const kvh: u32 = @intCast(shape.kvw / shape.hd);
++    const qh: u32 = @intCast(shape.qh);
++    const half: u32 = @intCast(shape.hd / 2); // rotate-half's pairs, a thread each
+     try glue.embedB16(set(e), e.stream, dr.ids, e.w.embed, dr.x, M, D, 1);
+     for (dr.layers, 0..) |l, li| {
+         // attention, wrapped in the attention conv
+@@ -122,27 +128,27 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+         {
+             var a: cuda.Args = .{};
+             a.add(dr.qkv);
+-            a.add(@as(i32, @intCast(df.QKV)));
++            a.add(@as(i32, @intCast(shape.qkv())));
+             a.add(l.qn);
+             a.add(l.kn);
+             a.add(dr.bpos);
+             a.add(df.EPS);
+-            a.add(df.THETA);
++            a.add(shape.theta);
+             a.add(dr.q);
+             a.add(dr.kb);
+             a.add(dr.vb);
+-            try go(dr.k.block_qkv, .{ .x = @intCast(M), .y = 32 + 8 }, 64, e, &a);
++            try go(dr.k.block_qkv, .{ .x = @intCast(M), .y = qh + kvh }, half, e, &a);
+         }
+         {
+             var a: cuda.Args = .{};
+             for ([_]u64{ dr.q, dr.kb, dr.vb, dr.rings, dr.starts, dr.froms }) |p| a.add(p);
+             a.add(@as(i32, @intCast(li)));
+-            a.add(df.SCALE);
++            a.add(shape.scale);
+             for ([_]u64{ dr.pm, dr.pl, dr.pacc }) |p| a.add(p);
+-            try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = df.CH }, 256, e, &a);
++            try go(dr.k.attn_part, .{ .x = @intCast(S), .y = kvh, .z = df.CH }, 256, e, &a);
+             var b: cuda.Args = .{};
+             for ([_]u64{ dr.pm, dr.pl, dr.pacc, dr.att }) |p| b.add(p);
+-            try go(dr.k.attn_merge, .{ .x = @intCast(M), .y = df.QH }, df.HD, e, &b);
++            try go(dr.k.attn_merge, .{ .x = @intCast(M), .y = qh }, @intCast(shape.hd), e, &b);
+         }
+         try lin(dr, e, dr.att, l.o, dr.a, M, false);
+         try conv(dr, e, dr.a, 1, l.a_base + 2 * D * 2, dr.x, true, M);
+@@ -167,7 +173,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+             a.add(dr.a);
+             a.add(@as(i32, @intCast(M)));
+             a.add(@as(i32, @intCast(dr.world)));
+-            try go(dr.k.sumn, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
++            try go(dr.k.sumn, .{ .x = @intCast(M), .y = @intCast(D / 1024) }, 256, e, &a);
+         } else try linB(dr, e, dr.act, l.down, dr.a, M, false);
+         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M);
+     }
+diff --git a/zig/src/families/glm/dflash_load.zig b/zig/src/families/glm/dflash_load.zig
+index 97c956940..c142cdf74 100644
+--- a/zig/src/families/glm/dflash_load.zig
++++ b/zig/src/families/glm/dflash_load.zig
+@@ -7,8 +7,6 @@ const q4 = @import("cuda_q4.zig");
+ const quant = @import("cuda_quant.zig");
+ const taps_mod = @import("cuda_taps.zig");
+ const df = @import("dflash.zig");
+-const D = df.D;
+-const KVW = df.KVW;
+ const FF = df.FF;
+ const Drafter = df.Drafter;
+ 
+@@ -126,7 +124,10 @@ fn layerName(b: *[96]u8, li: usize, s: []const u8) ![]const u8 {
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, rank: usize, world: usize, bits: u8) !*Drafter {
+     if (bits != 0 and bits != 4) return error.BadDrafterBits;
+     if (e.w.config.vocab < df.VOCAB) return error.TargetVocab;
+-    try checkConfig(gpa, io, dir);
++    const shape: df.Shape = if (e.w.config.loop.body > 0) df.loop else df.flash;
++    const D = shape.d;
++    const KVW = shape.kvw;
++    try checkConfig(gpa, io, dir, shape);
+     if (e.c.vocab != df.VOCAB) return error.DrafterConfigUnexpected; // MASK and drafts embed via the target's table
+     const checkpoint_digest = try core.checkpoint_identity.fullIdentity(gpa, io, dir);
+     const d = e.d;
+@@ -150,17 +151,17 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     const mlp = df.mlpSplit(world, e.settings.draftWide()); // the MLP split across the ranks, or whole
+     const split = mlp.split;
+     const ff = mlp.ff;
+-    const small: u64 = 6 * 4096 * 2 + 2 * 128 * 2 + 2 * 2 * 2 * D * 2 + 16 * 256;
++    const small: u64 = 6 * D * 2 + 2 * shape.hd * 2 + 2 * 2 * 2 * D * 2 + 16 * 256;
+     const per: u64 = if (bits == 4) 1 else 4; // quarter-bytes a weight: 4 bits (plus scales and biases below) or bf16
+-    const lin_elems: u64 = df.QKV * D + 2 * KVW * D + D * D + 2 * ff * D + 2 * KVW * D + 5 * D * D / df.LAYERS;
++    const lin_elems: u64 = shape.qkv() * D + 2 * KVW * D + D * D + 2 * ff * D + 2 * shape.dyn() * D + 5 * D * D / df.LAYERS;
+     const total: u64 = df.LAYERS * (lin_elems * per / 2 + lin_elems / 16 + D * ff * 2 + small + 32 * 256) + df.RANK * D * 2 + 2 * D * 2 + 64 * 256;
+     var wbuf = try cuda.DeviceBuffer.alloc(d, total);
+     errdefer wbuf.free();
+-    var tmp = try cuda.DeviceBuffer.alloc(d, 2 * FF * D * 2); // the largest linear as stored
++    var tmp = try cuda.DeviceBuffer.alloc(d, shape.largest(FF) * 2); // the largest linear as stored
+     defer tmp.free();
+-    var raw = try cuda.DeviceBuffer.alloc(d, df.rawBytes(bits, world, e.settings.draftWide()));
++    var raw = try cuda.DeviceBuffer.alloc(d, df.rawBytes(shape, bits, world, e.settings.draftWide()));
+     defer raw.free();
+-    var module = try cuda.Module.load(d, cuda.kernels.glm_dflash);
++    var module = try cuda.Module.load(d, if (shape.streams == 1) cuda.kernels.glm_loop_dflash else cuda.kernels.glm_dflash);
+     errdefer module.unload();
+     var l: Loader = .{ .gpa = gpa, .io = io, .file = file, .ents = &ents, .w = &wbuf, .tmp = &tmp, .mk = &e.m.mm, .qk = &e.m.quant, .pk = &e.m.q4, .qraw = &raw, .bits = bits, .stream = e.stream };
+     defer {
+@@ -169,14 +170,14 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     }
+     const dr = try gpa.create(Drafter);
+     errdefer gpa.destroy(dr);
+-    dr.* = .{ .checkpoint_digest = checkpoint_digest, .bits = bits, .gpa = gpa, .d = d, .module = module, .k = try df.Kernels.load(module), .weights = wbuf, .split = split, .ff = ff, .rank = rank, .world = world, .tap_rows = df.tapRows(e.bp.rows) };
++    dr.* = .{ .checkpoint_digest = checkpoint_digest, .bits = bits, .shape = shape, .tap_row = shape.tapRow(), .gpa = gpa, .d = d, .module = module, .k = try df.Kernels.load(module), .weights = wbuf, .split = split, .ff = ff, .rank = rank, .world = world, .tap_rows = df.tapRows(e.bp.rows) };
+     defer @import("cuda_load_owner.zig").drain(e.stream, d);
+     var nb: [4][96]u8 = undefined;
+     for (&dr.layers, 0..) |*lw, i| {
+         lw.in_norm = try l.raw(try layerName(&nb[0], i, "input_layernorm.weight"), D * 2);
+         lw.post_norm = try l.raw(try layerName(&nb[0], i, "post_attention_layernorm.weight"), D * 2);
+-        lw.qn = try l.raw(try layerName(&nb[0], i, "self_attn.q_norm.weight"), 128 * 2);
+-        lw.kn = try l.raw(try layerName(&nb[0], i, "self_attn.k_norm.weight"), 128 * 2);
++        lw.qn = try l.raw(try layerName(&nb[0], i, "self_attn.q_norm.weight"), shape.hd * 2);
++        lw.kn = try l.raw(try layerName(&nb[0], i, "self_attn.k_norm.weight"), shape.hd * 2);
+         lw.a_base = try l.raw(try layerName(&nb[0], i, "attention_conv.base_kernel"), 2 * 2 * D * 2);
+         lw.m_base = try l.raw(try layerName(&nb[0], i, "mlp_conv.base_kernel"), 2 * 2 * D * 2);
+         const q = try layerName(&nb[1], i, "self_attn.q_proj.weight");
+@@ -195,8 +196,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, null);
+             lw.down = try l.linearB(&.{down}, &.{D}, FF, null);
+         }
+-        lw.a_proj = try l.linear(&.{try layerName(&nb[1], i, "attention_conv.kernel_projection.weight")}, &.{KVW}, D, null);
+-        lw.m_proj = try l.linear(&.{try layerName(&nb[1], i, "mlp_conv.kernel_projection.weight")}, &.{KVW}, D, null);
++        lw.a_proj = try l.linear(&.{try layerName(&nb[1], i, "attention_conv.kernel_projection.weight")}, &.{shape.dyn()}, D, null);
++        lw.m_proj = try l.linear(&.{try layerName(&nb[1], i, "mlp_conv.kernel_projection.weight")}, &.{shape.dyn()}, D, null);
+     }
+     dr.fc = try l.linear(&.{"fc.weight"}, &.{D}, 5 * D, null);
+     dr.hproj = try l.linearB(&.{"candidate_selector.hidden_projection.weight"}, &.{df.RANK}, D, null);
+@@ -211,7 +212,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     const kn = dr.knobs;
+     std.log.info("dflash2: TF_GLM_DRAFT_NOISE={d} TF_GLM_DRAFT_EDGE={d} TF_GLM_DRAFT_BETA={?d} TF_GLM_DRAFT_CUTS={any}", .{ kn.noise, kn.edge, kn.beta, kn.cuts[0..kn.n_cuts] });
+     if (std.c.getenv("TF_GLM_DFLASH2_PROF") != null) dr.prof = io;
+-    std.log.info("dflash2: drafter from {s} (Apache-2.0), linears at {d} bits, {d:.2} GiB on the device", .{ dir, if (bits == 0) 16 else bits, @as(f64, @floatFromInt(l.at)) / (1 << 30) });
++    std.log.info("dflash2: drafter from {s}, linears at {d} bits, {d:.2} GiB on the device", .{ dir, if (bits == 0) 16 else bits, @as(f64, @floatFromInt(l.at)) / (1 << 30) });
+     return dr;
+ }
+ 
+@@ -235,6 +236,8 @@ const Tail = struct {
+ 
+ /// The drafter's scratch, every field one carved piece of one buffer.
+ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
++    const D: u64 = dr.shape.d;
++    const KVW: u64 = dr.shape.kvw;
+     const M: u64 = df.MAX_M;
+     const C: u64 = df.MAX_CTX;
+     const chunks: u64 = (head_n + 4095) / 4096;
+@@ -248,16 +251,16 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
+     if (dr.fc == .bf16) part = @max(part, mm.partBytes(64, dr.fc.bf16));
+     part = @max(part, mm.partBytes(64, dr.hproj));
+     const fields = .{
+-        .{ "x", M * D * 2 },                                                                     .{ "y", M * D * 2 },                        .{ "y2", M * D * 2 },                                     .{ "dyn", M * KVW * 2 },
+-        .{ "qkv", M * df.QKV * 2 },                                                              .{ "q", M * D * 2 },                        .{ "kb", M * KVW * 2 },                                   .{ "vb", M * KVW * 2 },
+-        .{ "att", M * D * 2 },                                                                   .{ "a", M * D * 2 },                        .{ "gu", M * 2 * FF * 2 },                                .{ "act", M * FF * 2 },
+-        .{ "hn", M * D * 2 },                                                                    .{ "xs", M * (D / 64) * 4 },                .{ "g", M * df.RANK * 4 },                                .{ "logits", M * head_n * 2 },
+-        .{ "part", part },                                                                       .{ "gs", C * 5 * (D / 64) * 4 },            .{ "sums", (if (dr.split) dr.world else 1) * M * D * 4 }, .{ "cin", C * df.TAP_ROW },
+-        .{ "c1", C * D * 2 },                                                                    .{ "ctx", C * D * 2 },                      .{ "ckv", C * 2 * KVW * 2 },                              .{ "taps_step", df.STEP_ROWS * df.TAP_ROW },
+-        .{ "taps_prefill", dr.tap_rows * df.TAP_ROW },                                           .{ "ids", M * 4 },                          .{ "bpos", M * 4 },                                       .{ "rings", df.MAX_S * 8 },
+-        .{ "starts", df.MAX_S * 8 },                                                             .{ "froms", df.MAX_S * 8 },                 .{ "cpos", C * 8 },                                       .{ "crings", C * 8 },
+-        .{ "gtk", @import("dflash_candidates.zig").Layout.init(dr.world, M, df.CW).device * 4 }, .{ "pv", M * chunks * df.TOPK * 4 },        .{ "pi", M * chunks * df.TOPK * 4 },                      .{ "pm", M * df.QH * df.CH * 4 },
+-        .{ "pl", M * df.QH * df.CH * 4 },                                                        .{ "pacc", M * df.QH * df.CH * df.HD * 4 },
++        .{ "x", M * D * 2 },                                                                     .{ "y", M * D * 2 },                 .{ "y2", M * D * 2 },                                     .{ "dyn", M * dr.shape.dyn() * 2 },
++        .{ "qkv", M * dr.shape.qkv() * 2 },                                                      .{ "q", M * D * 2 },                 .{ "kb", M * KVW * 2 },                                   .{ "vb", M * KVW * 2 },
++        .{ "att", M * D * 2 },                                                                   .{ "a", M * D * 2 },                 .{ "gu", M * 2 * FF * 2 },                                .{ "act", M * FF * 2 },
++        .{ "hn", M * D * 2 },                                                                    .{ "xs", M * (D / 64) * 4 },         .{ "g", M * df.RANK * 4 },                                .{ "logits", M * head_n * 2 },
++        .{ "part", part },                                                                       .{ "gs", C * 5 * (D / 64) * 4 },     .{ "sums", (if (dr.split) dr.world else 1) * M * D * 4 }, .{ "cin", C * dr.tap_row },
++        .{ "c1", C * D * 2 },                                                                    .{ "ctx", C * D * 2 },               .{ "ckv", C * 2 * KVW * 2 },                              .{ "taps_step", df.STEP_ROWS * dr.tap_row },
++        .{ "taps_prefill", dr.tap_rows * dr.tap_row },                                           .{ "ids", M * 4 },                   .{ "bpos", M * 4 },                                       .{ "rings", df.MAX_S * 8 },
++        .{ "starts", df.MAX_S * 8 },                                                             .{ "froms", df.MAX_S * 8 },          .{ "cpos", C * 8 },                                       .{ "crings", C * 8 },
++        .{ "gtk", @import("dflash_candidates.zig").Layout.init(dr.world, M, df.CW).device * 4 }, .{ "pv", M * chunks * df.TOPK * 4 }, .{ "pi", M * chunks * df.TOPK * 4 },                      .{ "pm", M * dr.shape.qh * df.CH * 4 },
++        .{ "pl", M * dr.shape.qh * df.CH * 4 },                                                  .{ "pacc", M * D * df.CH * 4 },
+     };
+     var at: u64 = 0;
+     inline for (fields) |f| {
+@@ -271,14 +274,14 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
+ }
+ 
+ /// Device bytes the drafter's scratch takes beside its weights (the memory budget's share, before loading).
+-pub fn checkConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
++pub fn checkConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, shape: df.Shape) !void {
+     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+     defer gpa.free(path);
+     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
+     defer gpa.free(text);
+     const p = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+     defer p.deinit();
+-    return configValue(p.value);
++    return if (shape.streams == 1) speculators(p.value, shape) else configValue(p.value);
+ }
+ 
+ /// Whether `key` is there and is the integer `want`: the file may hold any JSON in a field's place.
+@@ -287,13 +290,36 @@ fn is(o: std.json.ObjectMap, key: []const u8, want: i64) bool {
+     return v == .integer and v.integer == want;
+ }
+ 
++/// GLM-5.4's drafter, in the Speculators library's layout; its tap ids count the passes before each tap.
++fn speculators(root: std.json.Value, shape: df.Shape) !void {
++    if (root != .object) return error.NotDFlash2;
++    const o = root.object;
++    const held = o.get("transformer_layer_config") orelse return error.NotDFlash2;
++    if (held != .object) return error.NotDFlash2;
++    const tc = held.object;
++    const ok = is(tc, "hidden_size", @intCast(shape.d)) and is(tc, "num_hidden_layers", df.LAYERS) and
++        is(tc, "num_attention_heads", @intCast(shape.qh)) and is(tc, "num_key_value_heads", @intCast(shape.kvw / shape.hd)) and
++        is(tc, "head_dim", @intCast(shape.hd)) and is(tc, "intermediate_size", FF) and is(tc, "vocab_size", df.VOCAB) and
++        is(tc, "sliding_window", df.WIN) and is(o, "block_size", df.BLOCK) and is(o, "mask_token_id", df.MASK) and
++        is(o, "selector_top_k", df.TOPK) and is(o, "selector_rank", df.RANK) and
++        is(o, "conv_kernel_size", 2) and is(o, "conv_group_size", 16);
++    if (!ok) return error.DrafterConfigUnexpected;
++    const rope = tc.get("rope_parameters") orelse return error.DrafterConfigUnexpected;
++    if (rope != .object) return error.DrafterConfigUnexpected;
++    const theta = rope.object.get("rope_theta") orelse return error.DrafterConfigUnexpected;
++    if (theta != .float or theta.float != shape.theta) return error.DrafterConfigUnexpected;
++    const ids = o.get("aux_hidden_state_layer_ids") orelse return error.DrafterConfigUnexpected;
++    if (ids != .array or ids.array.items.len != shape.taps.len) return error.DrafterConfigUnexpected;
++    for (ids.array.items, shape.taps) |t, w| if (t != .integer or t.integer != w + 1) return error.DrafterConfigUnexpected;
++}
++
+ fn configValue(root: std.json.Value) !void {
+     if (root != .object) return error.NotDFlash2;
+     const o = root.object;
+     const held = o.get("dflash_config") orelse return error.NotDFlash2;
+     if (held != .object) return error.NotDFlash2;
+     const dc = held.object;
+-    const ok = is(o, "hidden_size", D) and is(o, "num_hidden_layers", df.LAYERS) and
++    const ok = is(o, "hidden_size", df.D) and is(o, "num_hidden_layers", df.LAYERS) and
+         is(o, "num_attention_heads", 32) and is(o, "num_key_value_heads", 8) and
+         is(o, "intermediate_size", FF) and is(o, "vocab_size", df.VOCAB) and
+         is(dc, "block_size", df.BLOCK) and is(dc, "mask_token_id", df.MASK) and
+@@ -345,7 +371,7 @@ test "GLM embedding: drafter checkConfig refuses missing fields and wrong JSON t
+     defer arena.deinit();
+     const a = arena.allocator();
+     const good = try std.json.Stringify.valueAlloc(a, .{
+-        .hidden_size = D,
++        .hidden_size = df.D,
+         .num_hidden_layers = df.LAYERS,
+         .num_attention_heads = 32,
+         .num_key_value_heads = 8,
+@@ -388,5 +414,24 @@ test "GLM embedding: drafter checkConfig refuses missing fields and wrong JSON t
+     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+     defer std.testing.allocator.free(path);
+     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "[1]" });
+-    try std.testing.expectError(error.NotDFlash2, checkConfig(std.testing.allocator, std.testing.io, path));
++    try std.testing.expectError(error.NotDFlash2, checkConfig(std.testing.allocator, std.testing.io, path, df.flash));
++    try std.testing.expectError(error.NotDFlash2, checkConfig(std.testing.allocator, std.testing.io, path, df.loop));
++}
++
++test "GLM-5.4 drafter: its published config is taken, and a wrong size, tap or rope base is refused" {
++    const good =
++        \\{"aux_hidden_state_layer_ids":[82,88,94,100,106],"block_size":8,"conv_group_size":16,"conv_kernel_size":2,
++        \\"mask_token_id":154856,"selector_rank":256,"selector_top_k":16,"transformer_layer_config":{"head_dim":64,
++        \\"hidden_size":6144,"intermediate_size":12288,"num_attention_heads":96,"num_hidden_layers":5,
++        \\"num_key_value_heads":12,"rope_parameters":{"rope_theta":8000000.0},"sliding_window":2048,"vocab_size":154880}}
++    ;
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    try speculators(try std.json.parseFromSliceLeaky(std.json.Value, a, good, .{}), df.loop);
++    for ([_][2][]const u8{ .{ "[82,", "[81," }, .{ "\"head_dim\":64", "\"head_dim\":128" }, .{ "8000000.0", "10000.0" }, .{ ":2048", ":1024" }, .{ "106]", "106,107]" } }) |swap| {
++        const bad = try std.mem.replaceOwned(u8, a, good, swap[0], swap[1]);
++        try std.testing.expect(!std.mem.eql(u8, bad, good));
++        try std.testing.expectError(error.DrafterConfigUnexpected, speculators(try std.json.parseFromSliceLeaky(std.json.Value, a, bad, .{}), df.loop));
++    }
+ }
+diff --git a/zig/src/native/cuda_open_refusal_test.zig b/zig/src/native/cuda_open_refusal_test.zig
+index 20fa0aaa8..99e97f338 100644
+--- a/zig/src/native/cuda_open_refusal_test.zig
++++ b/zig/src/native/cuda_open_refusal_test.zig
+@@ -53,11 +53,11 @@ test "a family's own --tp reaches it, and an open without --tp reaches its model
+     }
+ }
+ 
+-test "the CUDA registry lists GLM-5.4 once, for EXL3 packs, with no separate drafter" {
++test "the CUDA registry lists GLM-5.4 once, for EXL3 packs, with DFlash2 as its separate drafter" {
+     var found: usize = 0;
+     inline for (cuda.registry) |F| if (comptime std.mem.eql(u8, F.model_type, "glm_loop")) {
+         found += 1;
+-        try std.testing.expect(!F.takes_drafter and F.formats.len == 1);
++        try std.testing.expect(F.takes_drafter and F.formats.len == 1);
+         try std.testing.expectEqualStrings("exl3", F.formats[0]);
+     };
+     try std.testing.expectEqual(@as(usize, 1), found);
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index 34c43d51c..c55ca871f 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -119,7 +119,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+     if (std.mem.eql(u8, name, "q4wide_dense")) return @import("q4wide_kernels").q4wide_dense;
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "qwen4_paged_attn", "gemma4_ple", "gemma4_moe" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "tree_round", "act_rows", "gdn_prep", "gdn_prefill", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "qmm_volta", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "prefill_attention_volta", "vit", "embed_rows", "nvfp4_round", "sparse_rows", "sparse_pool", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "sparse_index_r1", "window_attention", "window_pages", "window_vonly", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "muse_glimmer_nvfp4", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "tree_round", "act_rows", "gdn_prep", "gdn_prefill", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "qmm_volta", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "prefill_attention_volta", "vit", "embed_rows", "nvfp4_round", "sparse_rows", "sparse_pool", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_loop_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "sparse_index_r1", "window_attention", "window_pages", "window_vonly", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "muse_glimmer_nvfp4", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_modelopt", "inkling2_loop_math", "inkling2_vision", "inkling2_dspark", "inkling2_dflash2" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder", "sparse_attention" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "zonos3", "zonos3_codec", "zonos3_encoder", "zonos3_teacher" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-- 
+2.53.0
+

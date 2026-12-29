@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:52:54 +1100
+Subject: [PATCH] cuda: serve FITQ 2.0 experts from the EXL3 kernels
+
+- 2 and 2.5 bits (GLM-5.4's gate and up, and down): grouped products and both output steps
+- A lane decodes one whole step an output: the rows' fragments take FITQ's input order
+- Step constants are picked with masks: as a choice they compiled to branches, at half the speed
+- Within 2e-7 of float64 numpy; experts take 3 to 4% longer than EXL3's, 4-bit dense 17%
+- The 173 EXL3 kernels of the two images compile to the same code; nothing launches these yet
+---
+ zig/kernels/cuda/exl3_decode.cuh       |   6 ++
+ zig/kernels/cuda/exl3_experts.cu       |   2 +
+ zig/kernels/cuda/exl3_fitq_experts.cuh |  73 ++++++++++++++++
+ zig/kernels/cuda/exl3_grouped.cuh      |   8 +-
+ zig/kernels/cuda/exl3_linear.cu        |   8 +-
+ zig/kernels/cuda/fitq2_lane.cuh        | 116 ++++++++++++-------------
+ 6 files changed, 145 insertions(+), 68 deletions(-)
+ create mode 100644 zig/kernels/cuda/exl3_fitq_experts.cuh
+
+diff --git a/zig/kernels/cuda/exl3_decode.cuh b/zig/kernels/cuda/exl3_decode.cuh
+index 198c2d912..ddc25f54a 100644
+--- a/zig/kernels/cuda/exl3_decode.cuh
++++ b/zig/kernels/cuda/exl3_decode.cuh
+@@ -24,6 +24,12 @@ template <> struct FitqOf<FITQ + 9> { using C = tf_fitq2::Fq4p5; };
+ template <> struct FitqOf<FITQ + 10> { using C = tf_fitq2::Fq5; };
+ template <> struct FitqOf<FITQ + 12> { using C = tf_fitq2::Fq6; };
+ 
++// Where lane t of a row's four finds its two pairs of a k step's 16 inputs: the mma's own order, or FITQ's.
++template <int K2>
++__host__ __device__ constexpr int input_at(int t) { return K2 > FITQ ? tf_fitq2::INPUT_STEP * t : 2 * t; }
++template <int K2>
++__host__ __device__ constexpr int input_pair() { return K2 > FITQ ? tf_fitq2::INPUT_PAIR : 8; }
++
+ // 32-bit words of a tile: 256 values of K2 / 2 bits.
+ template <int K2>
+ __host__ __device__ constexpr int tile_words() {
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 56b828474..90a886bf6 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -342,6 +342,8 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+ 
+ }  // namespace tf_exl3
+ 
++#include "exl3_fitq_experts.cuh"
++
+ extern "C" __global__ void tf_exl3_plan_rotate(const PlanStage a) {
+     const int it = blockIdx.x, blk = blockIdx.y, mat = blockIdx.z;
+     if (it >= a.counts[0]) return;
+diff --git a/zig/kernels/cuda/exl3_fitq_experts.cuh b/zig/kernels/cuda/exl3_fitq_experts.cuh
+new file mode 100644
+index 000000000..5f29c82b3
+--- /dev/null
++++ b/zig/kernels/cuda/exl3_fitq_experts.cuh
+@@ -0,0 +1,73 @@
++// FITQ 2.0 routed experts on the EXL3 plan: the grouped products of one fixed width, and the two output steps.
++// The scales sg, su and sd are fp32 [E, N], unit * s_row with the output's sign (fitq_finish).
++#pragma once
++
++#define TF_EXL3_FITQ_GROUPED(HALVES)                                                                   \
++    extern "C" __global__ void tf_exl3_grouped_fitq_##HALVES(tf_exl3::GroupedArgs a) {                 \
++        constexpr int K2 = tf_exl3::FITQ + HALVES;                                                     \
++        tf_exl3::grouped_body<2, 8, 4, GROUPED_LOAD, 1, K2>(a, blockIdx.x, blockIdx.y, blockIdx.z);    \
++    }
++TF_EXL3_FITQ_GROUPED(4)  // 2 bits: GLM-5.4's gate and up
++TF_EXL3_FITQ_GROUPED(5)  // 2.5 bits: its down
++#undef TF_EXL3_FITQ_GROUPED
++
++namespace tf_exl3 {
++
++// Pair p's partials over the K splits, added in order, 4 outputs a lane.
++__device__ __forceinline__ void split_sum(const float* z, int sk, int p, int pairs, int n, int col, float (&v)[4]) {
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        float s = 0.f;
++        for (int q = 0; q < sk; ++q) s += z[((size_t)q * pairs + p) * n + col + j];
++        v[j] = s;
++    }
++}
++
++// tf_exl3_gateup_epilogue (bf16 roundings, act_mode 0) with FITQ's output step; svh_g and svh_u are the fp32 scales.
++extern "C" __global__ void tf_exl3_gateup_fitq(const GateUpArgs a) {
++    const int p = blockIdx.x, lane = threadIdx.x, col = blockIdx.y * 128 + 4 * lane;
++    const int e = a.pick[p];
++    if (e < 0 || e >= a.experts) return;
++    const size_t at = (size_t)e * a.n + col;
++    float g[4], u[4];
++    split_sum(a.z, a.sk, p, a.p, a.n, col, g);
++    split_sum(a.z + (size_t)a.sk * a.p * a.n, a.sk, p, a.p, a.n, col, u);
++    fitq_finish(g, lane, reinterpret_cast<const float*>(a.svh_g) + at);
++    fitq_finish(u, lane, reinterpret_cast<const float*>(a.svh_u) + at);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        float gg = bf16r(g[j]), uu = bf16r(u[j]);
++        if (a.limit > 0) { gg = upTo(gg, a.limit); uu = within(uu, a.limit); }
++        g[j] = bf16r(bf16r(gg / (1.f + expf(-gg))) * uu) * __half2float(a.suh_d[at + j]);
++    }
++    gateup_store(a, p, col, lane, g);
++}
++
++// tf_exl3_down_combine with FITQ's output step: the slots' rows, then their weighted sum if there are weights.
++extern "C" __global__ void tf_exl3_down_fitq(const DownArgs a) {
++    __shared__ float4 part[32][32];                          // [slot][lane]: the slot's 4 outputs of the lane
++    const int r = blockIdx.x, k = threadIdx.x >> 5, lane = threadIdx.x & 31, col = blockIdx.y * 128 + 4 * lane;
++    const int p = r * a.slots + k, e = a.pick[p];
++    float4* y = reinterpret_cast<float4*>(a.y + (size_t)p * a.d + col);
++    if (e >= 0 && e < a.experts) {
++        float v[4];
++        split_sum(a.z, a.sk, p, a.p, a.d, col, v);
++        fitq_finish(v, lane, reinterpret_cast<const float*>(a.svh_d) + (size_t)e * a.d + col);
++        *y = make_float4(v[0], v[1], v[2], v[3]);
++        if (a.wts) part[k][lane] = make_float4(v[0], v[1], v[2], v[3]);
++    } else if (a.wts) {
++        part[k][lane] = *y;                                  // a shared slot's row, already there
++    }
++    if (!a.wts) return;
++    __syncthreads();
++    if (k != 0) return;
++    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
++    for (int q = 0; q < a.slots; ++q) {
++        const float w = a.wts[r * a.slots + q];
++        const float4 v = part[q][lane];
++        s = make_float4(fmaf(w, v.x, s.x), fmaf(w, v.y, s.y), fmaf(w, v.z, s.z), fmaf(w, v.w, s.w));
++    }
++    *reinterpret_cast<float4*>(a.out + (size_t)r * a.d + col) = s;
++}
++
++}  // namespace tf_exl3
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index 0e71d3cbf..757ed5d13 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -93,8 +93,8 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+         for (int m = 0; m < MT; ++m) {
+             a[m][0] = ok0[m] ? *reinterpret_cast<const uint32_t*>(x0[m] + k) : 0u;
+             a[m][1] = ok1[m] ? *reinterpret_cast<const uint32_t*>(x1[m] + k) : 0u;
+-            a[m][2] = ok0[m] ? *reinterpret_cast<const uint32_t*>(x0[m] + k + 8) : 0u;
+-            a[m][3] = ok1[m] ? *reinterpret_cast<const uint32_t*>(x1[m] + k + 8) : 0u;
++            a[m][2] = ok0[m] ? *reinterpret_cast<const uint32_t*>(x0[m] + k + input_pair<K2>()) : 0u;
++            a[m][3] = ok1[m] ? *reinterpret_cast<const uint32_t*>(x1[m] + k + input_pair<K2>()) : 0u;
+         }
+ #pragma unroll
+         for (int j = 0; j < NT; ++j) {
+@@ -147,8 +147,8 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+     const half* x1[MT];
+ #pragma unroll
+     for (int m = 0; m < MT; ++m) {
+-        x0[m] = X + (size_t)(r0[m] < 0 ? 0 : r0[m]) * a.k + 2 * t;
+-        x1[m] = X + (size_t)(r1[m] < 0 ? 0 : r1[m]) * a.k + 2 * t;
++        x0[m] = X + (size_t)(r0[m] < 0 ? 0 : r0[m]) * a.k + input_at<FIXED_K2>(t);
++        x1[m] = X + (size_t)(r1[m] < 0 ? 0 : r1[m]) * a.k + input_at<FIXED_K2>(t);
+     }
+     const int per_warp = (a.k >> 4) / a.sk / W;
+     const int kt0 = split * (per_warp * W) + warp * per_warp;
+diff --git a/zig/kernels/cuda/exl3_linear.cu b/zig/kernels/cuda/exl3_linear.cu
+index 961fa2be6..76eac3725 100644
+--- a/zig/kernels/cuda/exl3_linear.cu
++++ b/zig/kernels/cuda/exl3_linear.cu
+@@ -196,10 +196,10 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
+ 
+         // x's fragments of k step kt: rows g (and g + 8): [0] [2] k 2t.., 2t + 8..; [1] [3] the same of row g + 8
+         auto load_x = [&](int kt, uint32_t (&u)[4]) {
+-            u[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+-            u[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+-            u[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+-            u[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
++            u[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + input_at<K2>(t)));
++            u[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + input_at<K2>(t) + input_pair<K2>()));
++            u[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + input_at<K2>(t)));
++            u[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + input_at<K2>(t) + input_pair<K2>()));
+         };
+ #pragma unroll 1
+         for (int i = 0; i < per_warp; ++i) {
+diff --git a/zig/kernels/cuda/fitq2_lane.cuh b/zig/kernels/cuda/fitq2_lane.cuh
+index 488fbe283..d37c5e676 100644
+--- a/zig/kernels/cuda/fitq2_lane.cuh
++++ b/zig/kernels/cuda/fitq2_lane.cuh
+@@ -23,88 +23,84 @@ using Fq4p5 = Code<32, 10, 2, 3, 1, 4, 57>;
+ using Fq5 = Code<32, 8, 3, 3, 4, 7, 229>;
+ using Fq6 = Code<32, 8, 4, 4, 3, 4, 240>;
+ 
+-__host__ __device__ constexpr uint32_t k0(int p) {
+-    return p == 0 ? 0xA4B0A0D3u : p == 1 ? 0x56A38BFBu : p == 2 ? 0x67BC822Du : 0xED744423u;
+-}
+-__host__ __device__ constexpr uint32_t k1(int p) {
+-    return p == 0 ? 0xCA260199u : p == 1 ? 0xE0A3BAE7u : p == 2 ? 0x30541CA5u : 0x6764AA37u;
++// One of four constants by step, in masks: written as a choice it compiles to branches, a lane's every step.
++template <uint32_t A, uint32_t B, uint32_t C, uint32_t D>
++__host__ __device__ constexpr uint32_t pick(int t) {
++    const uint32_t lo = 0u - (uint32_t)(t & 1), hi = 0u - (uint32_t)((t >> 1) & 1);
++    return A ^ (lo & (A ^ B)) ^ (hi & ((A ^ C) ^ (lo & (A ^ B ^ C ^ D))));
+ }
++__host__ __device__ constexpr uint32_t k0(int t) { return pick<0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u>(t); }
++__host__ __device__ constexpr uint32_t k1(int t) { return pick<0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u>(t); }
++static_assert(k0(0) == 0xA4B0A0D3u && k0(1) == 0x56A38BFBu && k0(2) == 0x67BC822Du && k0(3) == 0xED744423u);
++static_assert(k1(0) == 0xCA260199u && k1(1) == 0xE0A3BAE7u && k1(2) == 0x30541CA5u && k1(3) == 0x6764AA37u);
+ 
+-// A lane's values: outputs n = lane / 4 and n + 8, inputs k = 2 (lane % 4) + {0, 1, 8, 9}: two steps an output.
+-__host__ __device__ constexpr int step_of(int lane, int half, int s) {
+-    return 4 * ((lane >> 2) + 8 * half) + 2 * s + ((lane & 3) >> 1);
+-}
++// A lane's values: outputs n = lane / 4 and n + 8, inputs 4 (lane % 4) + 0..3, one whole step an output. The mma puts a
++// lane's inputs at 2 (lane % 4) + {0, 1, 8, 9}: the rows' fragments take the same order (INPUT_STEP, INPUT_PAIR).
++constexpr int INPUT_STEP = 4, INPUT_PAIR = 2;
++__host__ __device__ constexpr int step_of(int lane, int half) { return 4 * ((lane >> 2) + 8 * half) + (lane & 3); }
+ template <class C>
+ __host__ __device__ constexpr int first_bit(int t) { return ((t + 1) * C::KSC - 32 + 32 * C::WC) % (32 * C::WC); }
+ 
+-// Ring words an output's two windows span: the most over the lanes.
+-template <class C> __host__ __device__ constexpr int ring_words() {
+-    int most = 0;
+-    for (int l = 0; l < 32; ++l)
+-        for (int h = 0; h < 2; ++h) {
+-            const int need = first_bit<C>(step_of(l, h, 0)) % 32 + 2 * C::KSC + 32;
+-            most = need > most ? need : most;
+-        }
+-    return (most + 31) / 32;
+-}
++// Words a step takes: its window's two of the ring, then its fine ones.
++template <class C>
++__host__ __device__ constexpr int step_words() { return 2 + (C::FB == 0 ? 0 : C::FB == 3 ? 2 : 1); }
+ template <class C>
+-__host__ __device__ constexpr int fine_words() { return C::FB == 0 ? 0 : C::FB == 3 ? 3 : C::FB == 4 ? 2 : 1; }
+-template <class C> __host__ __device__ constexpr int lane_words() { return 2 * (ring_words<C>() + fine_words<C>()); }
++__host__ __device__ constexpr int lane_words() { return 2 * step_words<C>(); }
+ 
+-// The tile's word that `lane` reads as its i-th (i < lane_words): both outputs' ring words, then their fine words.
+-template <class C> __host__ __device__ __forceinline__ int word_at(int lane, int i) {
+-    constexpr int RW = ring_words<C>(), FW = fine_words<C>();
+-    const int half = i / (RW + FW), j = i % (RW + FW);
+-    const int t = step_of(lane, half, 0);
+-    if (j < RW) return ((first_bit<C>(t) >> 5) + j) % C::WC;
+-    const int n = t >> 2, f = j - RW;
+-    return C::WC + (C::FB == 1 ? n >> 1 : C::FB == 2 ? n : C::FB == 3 ? 3 * (n >> 1) + f : 2 * n + f);
++// The tile's word that `lane` reads as its i-th (i < lane_words): one output's step, then the other's.
++template <class C>
++__host__ __device__ __forceinline__ int word_at(int lane, int i) {
++    const int t = step_of(lane, i / step_words<C>()), j = i % step_words<C>();
++    if (j < 2) return ((first_bit<C>(t) >> 5) + j) % C::WC;
++    if (C::FB != 3) return C::WC + t * C::FB / 8;
++    const int s = t & 7;                                    // 3 fine bits: steps 6 and 7 of 8 span two of three words
++    return C::WC + 3 * (t >> 3) + (s < 6 ? s >> 1 : s - 6 + j - 2);
+ }
+ 
+-// Four 8-bit fine values of step t from its output's fine words.
+-template <class C> __device__ __forceinline__ uint32_t fine(const uint32_t* w, int t) {
++// Four 8-bit fine values of step t from its fine words.
++template <class C>
++__device__ __forceinline__ uint32_t fine(const uint32_t* w, int t) {
+     if constexpr (C::FB == 0) return 0u;
+     else if constexpr (C::FB == 1) return (w[0] >> (t & 7)) & 0x01010101u;
+     else if constexpr (C::FB == 2) return (w[0] >> (2 * (t & 3))) & 0x03030303u;
+-    else if constexpr (C::FB == 4) return (w[(t >> 1) & 1] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
++    else if constexpr (C::FB == 4) return (w[0] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+     else {
+         const int s = t & 7;
+         if (s == 6) return ((w[0] >> 6) & 0x03030303u) | ((w[1] >> 4) & 0x04040404u);
+-        if (s == 7) return ((w[1] >> 7) & 0x01010101u) | ((w[2] >> 5) & 0x06060606u);
+-        return ((s < 2 ? w[0] : s < 4 ? w[1] : w[2]) >> (3 * (s & 1))) & 0x07070707u;
++        if (s == 7) return ((w[0] >> 7) & 0x01010101u) | ((w[1] >> 5) & 0x06060606u);
++        return (w[0] >> (3 * (s & 1))) & 0x07070707u;
+     }
+ }
+ 
++// Two values (bytes 0 and 2 of two) less the centre, as fp16: 512 + q, whose last place is a half, less 512 + centre.
++template <class C>
++__device__ __forceinline__ uint32_t centred(uint32_t two) {
++    const uint32_t up = 0x60006000u + 2u * two;
++    const half2 less = __half2half2(__ushort_as_half((unsigned short)(0xE000 + C::CENTRE2)));
++    const half2 v = __hadd2(*reinterpret_cast<const half2*>(&up), less);
++    return *reinterpret_cast<const uint32_t*>(&v);
++}
++
++// Step t's four values from its words, as one output's B fragment.
++template <class C>
++__device__ __forceinline__ void decode_step(const uint32_t* w, int t, uint32_t (&b)[2]) {
++    uint32_t x = __funnelshift_l(w[1], w[0], first_bit<C>(t) & 31);
++    if constexpr (C::L < 32) x &= (1u << C::L) - 1u;
++    const uint32_t A = x * k0(t), B = x * k1(t);
++    uint32_t q = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
++    if constexpr (C::NIB == 3) q += B & 0x0F0F0F0Fu;
++    if constexpr (C::NIB == 4) q += B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
++    q = C::SC * q + C::DELTA * fine<C>(w + 2, t);
++    b[0] = centred<C>(__byte_perm(q, 0u, 0x4140));
++    b[1] = centred<C>(__byte_perm(q, 0u, 0x4342));
++}
++
+ // This lane's 8 values as the B fragments of the tile's two n8 halves: outputs 0-7 in b0, 8-15 in b1.
+ template <class C>
+ __device__ __forceinline__ void decode_lane(const uint32_t (&w)[lane_words<C>()], int lane, uint32_t (&b0)[2],
+                                             uint32_t (&b1)[2]) {
+-    constexpr int RW = ring_words<C>(), STRIDE = RW + fine_words<C>();
+-#pragma unroll
+-    for (int half = 0; half < 2; ++half) {
+-        const uint32_t* h = w + half * STRIDE;
+-        const int t0 = step_of(lane, half, 0), d0 = first_bit<C>(t0) & 31;
+-#pragma unroll
+-        for (int s = 0; s < 2; ++s) {
+-            const int t = t0 + 2 * s, d = d0 + 2 * s * C::KSC;
+-            uint32_t x;                                    // indexing by a run-time d would go through the stack
+-            if constexpr (RW == 2) x = __funnelshift_lc(h[1], h[0], d);
+-            else x = d < 32 ? __funnelshift_l(h[1], h[0], d) : __funnelshift_l(h[RW - 1], h[1], d);
+-            if constexpr (C::L < 32) x &= (1u << C::L) - 1u;
+-            const int p = t & 3;
+-            const uint32_t A = x * k0(p), B = x * k1(p);
+-            uint32_t q = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+-            if constexpr (C::NIB == 3) q += B & 0x0F0F0F0Fu;
+-            if constexpr (C::NIB == 4) q += B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
+-            q = C::SC * q + C::DELTA * fine<C>(h + RW, t);
+-            // bytes (0, 1) or (2, 3) as fp16 512 + q, whose last place is a half, less 512 + centre: exact
+-            const uint32_t two = (lane & 1) ? __byte_perm(q, 0u, 0x4342) : __byte_perm(q, 0u, 0x4140);
+-            const uint32_t up = 0x60006000u + 2u * two;
+-            const half2 less = __half2half2(__ushort_as_half((unsigned short)(0xE000 + C::CENTRE2)));
+-            const half2 v = __hadd2(*reinterpret_cast<const half2*>(&up), less);
+-            (half ? b1 : b0)[s] = *reinterpret_cast<const uint32_t*>(&v);
+-        }
+-    }
++    decode_step<C>(w, step_of(lane, 0), b0);
++    decode_step<C>(w + step_words<C>(), step_of(lane, 1), b1);
+ }
+ 
+ }  // namespace tf_fitq2
+-- 
+2.53.0
+

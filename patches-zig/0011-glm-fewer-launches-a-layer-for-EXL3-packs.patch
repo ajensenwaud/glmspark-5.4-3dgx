@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ajensenwaud <ajensenwaud@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:08:09 +1100
+Subject: [PATCH] glm: fewer launches a layer for EXL3 packs
+
+q_a with kv_a, and gate with up, run as one launch each. The experts
+use the fused mul1 kernels. The loop prefetches its next weights and
+reports its sections to TF_GLM_PROF.
+---
+ zig/src/families/glm/cuda_dsa_block.zig       |  7 +++
+ zig/src/families/glm/cuda_engine.zig          |  5 +-
+ zig/src/families/glm/cuda_l2pf.zig            |  7 ++-
+ zig/src/families/glm/cuda_loop.zig            | 11 ++++
+ zig/src/families/glm/cuda_mul1.zig            | 55 ++++++++++++++++++-
+ zig/src/families/glm/cuda_mul1_load.zig       | 10 +++-
+ zig/src/families/glm/cuda_mul1_test.zig       | 53 ++++++++++++++----
+ zig/src/families/glm/cuda_prof.zig            | 10 ++--
+ zig/src/families/glm/cuda_proj.zig            |  3 +-
+ .../families/glm/cuda_prompt_trace_test.zig   |  6 +-
+ 10 files changed, 137 insertions(+), 30 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index ab8a96de1..b9cd2114d 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -140,12 +140,19 @@ pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize,
+ /// The block up to its out_proj (s.vn holds the expanded rows).
+ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
+     try prepareMode(k.set, stream, l, s, x, x_stride, rows, sparseRows(l, host_pos, rows), k.prof, false, k.columns);
++    windowMark(k, stream, .project);
+     try attend(k, stream, l, c, s, 0, rows, pos, host_pos, nch, part_rows);
++    windowMark(k, stream, .attend);
+     const stamp = prof.span(k.prof, stream, .projections);
+     defer stamp.end();
+     try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
+ }
+ 
++/// A verify window's time so far belongs to `section`; prompt chunks have their own trace.
++pub fn windowMark(k: Kernels, stream: cuda.Stream, section: prof.Section) void {
++    if (k.prof) |p| if (!k.set.prompt) p.mark(stream, section);
++}
++
+ /// Whether a sequence at `host_pos` has rows past the dense limit among its next `rows` (the sparse pass).
+ pub fn sparseRows(l: Layer, host_pos: usize, rows: usize) bool {
+     return host_pos + rows - 1 >= l.dense_limit;
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 7a62552c3..6036603f0 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -185,7 +185,10 @@ pub const Engine = struct {
+         const block32 = if (is_tfq3 or exl3.isExl3(gpa, text) or @import("cuda_admit.zig").plain(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
+         var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3, if (is_tfq6) .{ .width = share.moeMost(&c), .dims = c.hidden } else null);
+         errdefer m.deinit();
+-        if (c.exl3_mul1) m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
++        if (c.exl3_mul1) {
++            m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
++            try m.exl3.loadItemKernels(); // gate/up sums and down with its end, a program each: the same bits
++        }
+         const pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
+         const joint_experts = pair and o.settings.pair_experts;
+         var pieces = try fw.Pieces.init(d, o.settings.pieces, pair, o.settings.prefill_overlap and o.drafter and world == 2 and !c.dsa);
+diff --git a/zig/src/families/glm/cuda_l2pf.zig b/zig/src/families/glm/cuda_l2pf.zig
+index 8bb7f547a..814fbfddf 100644
+--- a/zig/src/families/glm/cuda_l2pf.zig
++++ b/zig/src/families/glm/cuda_l2pf.zig
+@@ -78,7 +78,9 @@ const Sources = struct {
+         switch (w) {
+             .bf16 => |p| s.add(p),
+             .fp8g, .mxfp8 => |q| s.lane(q),
+-            .exl3, .exl3_pair, .tfq3, .tfq3_pair, .tfq5, .tfq5_pair => {},
++            .exl3 => |x| s.add(x.trellis),
++            .exl3_pair => |p| for (p) |x| s.add(x.trellis),
++            .tfq3, .tfq3_pair, .tfq5, .tfq5_pair => {},
+         }
+     }
+ };
+@@ -115,7 +117,8 @@ fn sources(l: weights.Layer, site: Site) Sources {
+                 },
+                 .bf16 => |x| s.add(x.gu),
+                 .mxfp8 => |x| s.lane(x.gu),
+-                .exl3, .tfq3, .tfq5 => {},
++                .exl3 => |x| for (x.gu) |g| s.add(g.trellis),
++                .tfq3, .tfq5 => {},
+             },
+         },
+         .o => switch (l.mixer) {
+diff --git a/zig/src/families/glm/cuda_loop.zig b/zig/src/families/glm/cuda_loop.zig
+index 6d6164de9..1ec92976a 100644
+--- a/zig/src/families/glm/cuda_loop.zig
++++ b/zig/src/families/glm/cuda_loop.zig
+@@ -162,6 +162,7 @@ pub fn whole(f: *const fw.Forward, R: usize) !void {
+     const loop = c.loop;
+     const layers: u32 = @intCast(f.ranks[0].w.layers.len);
+     const runs = if (layers == c.layers) loop.runs() else layers;
++    const pf = f.prefetch();
+     for (f.ranks) |r| {
+         if (r.segs.len > 0) return error.LoopSetting;
+         try r.st.loop.?.ready(f.stream, r.st.caches[@min(loop.prelude, layers)..@min(loop.prelude + loop.body, layers)], r.st.pos, R);
+@@ -185,17 +186,25 @@ pub fn whole(f: *const fw.Forward, R: usize) !void {
+             } else try second(k, f.stream, a, r, j, R);
+             try dsa_block.fill(f.set(), f.stream, a, r.b.dsa, 0, R, fw.Forward.slot(r, R));
+         }
++        if (f.prof) |p| p.mark(f.stream, .mla);
++        if (pf) |p| try p.fork(f.stream, j, .f);
+         try resolve(f, R);
++        if (f.prof) |p| p.mark(f.stream, .gather_a);
+         for (f.ranks) |r| {
+             const l = r.w.layers[j];
+             try f.pre(r, l.ffn_hc, l.post_norm, R);
+             try f.ffn(r, l, R, fw.Forward.slot(r, R));
+         }
++        if (f.prof) |p| p.mark(f.stream, if (f.ranks[0].w.layers[j].ffn == .dense) .dense else .shared);
++        // site n of a layer reads the one after it: name the one before the next run's
++        if (pf) |p| if (run + 1 < runs) try p.fork(f.stream, loop.layerOf(run + 1) - 1, .n);
+         try resolve(f, R);
++        if (f.prof) |p| p.mark(f.stream, .gather_b);
+         if (looped and j + 1 == loop.prelude + loop.body) if (layers == c.layers) for (f.ranks) |r|
+             try gate(f, r, cycle, R);
+     }
+     for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
++    if (pf) |p| try p.join(f.stream);
+ }
+ 
+ fn resolve(f: *const fw.Forward, R: usize) !void {
+@@ -210,6 +219,7 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r:
+     var l = layer;
+     l.index.own = false; // it reads the first cycle's picks, and keeps no index keys
+     try dsa_block.prepareKernels(k, stream, l, s, r.b.normed, c.hidden, rows, false);
++    dsa_block.windowMark(k, stream, .project);
+     const first = st.caches[j].lc;
+     const keys = &st.loop.?;
+     const set = try keys.at(j - c.loop.prelude, first);
+@@ -218,6 +228,7 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r:
+     try dsa_block.ropeQueries(k.set, stream, l, s, rows, st.pos_dev);
+     try keyLists(k, stream, r, j, rows);
+     try latent.sparseAttentionFormat(k.set, stream, s.qa, first, 0, .{}, s.tokens, s.counts, c.keyWidth() + c.loop.window, s.partials, s.ol, rows, l.heads, l.row(), l.scale());
++    dsa_block.windowMark(k, stream, .attend);
+     try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_mul1.zig b/zig/src/families/glm/cuda_mul1.zig
+index 9c17fc628..dc65ede53 100644
+--- a/zig/src/families/glm/cuda_mul1.zig
++++ b/zig/src/families/glm/cuda_mul1.zig
+@@ -53,6 +53,54 @@ pub const Runtime = struct {
+         return r.runFirst(stream, w, x, ldx, out, ldy, rows, wide, prompt, w.n);
+     }
+ 
++    /// Two projections of one input into consecutive columns of each row, the second's first `rest`. Up to 16 rows of
++    /// 4-bit weights take one rotation and one launch (exl3.Linear.matmulGroup: each keeps its own bits).
++    pub fn runPair(r: *const Runtime, stream: cuda.Stream, ws: [2]cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool, rest: usize) !void {
++        const elem: usize = if (wide) 4 else 2;
++        const n0: usize = ws[0].n;
++        const n1: usize = ws[1].n;
++        const second = out + n0 * elem;
++        if (!r.pairs(ws, rows) or (rows > 1 and ldx != ws[0].k)) {
++            try r.run(stream, ws[0], x, ldx, out, ldy, rows, wide, prompt);
++            return r.runFirst(stream, ws[1], x, ldx, second, ldy, rows, wide, prompt, rest);
++        }
++        if (rest == 0 or rest > n1 or ldy < n0 + rest) return error.RowStride;
++        const xh = r.dense.xh.?.ptr;
++        const z: u64 = if (r.dense.z) |b| b.ptr else 0;
++        const held = (r.output orelse return error.Exl3Scratch).ptr;
++        const y: cuda.exl3.DType = if (wide) .f32 else .bf16;
++        if (rows == 1) { // the first in its place; a padded second beside it first
++            const ys = [2]u64{ out, if (rest == n1) second else held };
++            try r.dense.lin.matmulGroup(stream, &ws, x, .bf16, 1, &ys, y, xh, z, r.dense.counters.?.ptr);
++            if (rest != n1) try copy(stream, second, rest * elem, held, rest * elem, rest * elem, 1);
++            return;
++        }
++        const ys = [2]u64{ held, held + rows * n0 * elem };
++        try r.dense.lin.matmulGroup(stream, &ws, x, .bf16, rows, &ys, y, xh, z, r.dense.counters.?.ptr);
++        try copy(stream, out, ldy * elem, ys[0], n0 * elem, n0 * elem, rows);
++        try copy(stream, second, ldy * elem, ys[1], n1 * elem, rest * elem, rows);
++    }
++
++    /// Whether `ws` run as one group at `rows`: a shape the kernel takes and scratch `reservePair` made.
++    fn pairs(r: *const Runtime, ws: [2]cuda.exl3.Weight, rows: usize) bool {
++        if (!cuda.exl3.groupable(&ws, rows)) return false;
++        const L = cuda.exl3.Linear;
++        const zb = L.zBytes(ws[0], rows) + L.zBytes(ws[1], rows);
++        const have = struct {
++            fn f(b: ?cuda.DeviceBuffer, n: usize) bool {
++                return n == 0 or (b != null and b.?.len >= n);
++            }
++        }.f;
++        return have(r.dense.xh, 2 * rows * ws[0].k * 2) and have(r.dense.z, zb) and
++            have(r.dense.counters, L.counterBytes(ws[0]) + L.counterBytes(ws[1])) and
++            have(r.output, rows * (@as(usize, ws[0].n) + ws[1].n) * 4);
++    }
++
++    /// `reserve` for a pair `runPair` launches at once.
++    pub fn reservePair(r: *Runtime, stream: cuda.Stream, ws: [2]cuda.exl3.Weight) !void {
++        try r.dense.reserveGroup(stream, &ws);
++    }
++
+     /// `run` that writes each row's first `cols` outputs: a projection stored padded to whole 128-blocks.
+     pub fn runFirst(r: *const Runtime, stream: cuda.Stream, w: cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool, cols: usize) !void {
+         _ = prompt; // Dense.prompt and Dense.decode both use the same 128-row linear calls.
+@@ -71,10 +119,11 @@ pub const Runtime = struct {
+         while (start < rows) : (start += 128) {
+             const count = @min(rows - start, 128);
+             const src = x + start * ldx * 2;
+-            const contiguous_in = if (ldx == w.k) src else input.ptr;
+-            if (ldx != w.k) try copy(stream, input.ptr, w.k * 2, src, ldx * 2, w.k * 2, count);
++            const packed_in = ldx == w.k or count == 1;
++            const contiguous_in = if (packed_in) src else input.ptr;
++            if (!packed_in) try copy(stream, input.ptr, w.k * 2, src, ldx * 2, w.k * 2, count);
+             const dest = out + start * ldy * elem;
+-            const whole = cols == w.n and ldy == w.n;
++            const whole = cols == w.n and (ldy == w.n or count == 1);
+             const contiguous = if (whole) dest else output.ptr;
+             try r.dense.lin.matmul(stream, w, contiguous_in, .bf16, count, contiguous, if (wide) .f32 else .bf16, r.dense.xh.?.ptr, if (r.dense.z) |b| b.ptr else 0, r.dense.counters.?.ptr);
+             if (!whole) try copy(stream, dest, ldy * elem, output.ptr, w.n * elem, cols * elem, count);
+diff --git a/zig/src/families/glm/cuda_mul1_load.zig b/zig/src/families/glm/cuda_mul1_load.zig
+index 709075d6e..39d7dd014 100644
+--- a/zig/src/families/glm/cuda_mul1_load.zig
++++ b/zig/src/families/glm/cuda_mul1_load.zig
+@@ -68,12 +68,18 @@ pub fn cut(L: anytype, comptime name: []const u8, args: anytype, k: usize, n: us
+ 
+ /// Two projections with independent rotations; their rounded outputs occupy consecutive columns of each row.
+ pub fn pair(L: anytype, comptime first: []const u8, comptime second: []const u8, args: anytype, k: usize, n0: usize, n1: usize) !projection.Proj {
+-    return .{ .exl3_pair = .{ try single(L, first, args, k, n0), try single(L, second, args, k, stored(n1)) } };
++    return grouped(L, .{ try single(L, first, args, k, n0), try single(L, second, args, k, stored(n1)) });
+ }
+ 
+ /// `pair` by one rank's outputs `ns` of each (gate and up).
+ pub fn pairCut(L: anytype, comptime first: []const u8, comptime second: []const u8, args: anytype, k: usize, n: usize, ns: Span) !projection.Proj {
+-    return .{ .exl3_pair = .{ try cut(L, first, args, k, n, full(k), ns), try cut(L, second, args, k, n, full(k), ns) } };
++    return grouped(L, .{ try cut(L, first, args, k, n, full(k), ns), try cut(L, second, args, k, n, full(k), ns) });
++}
++
++/// The pair with the scratch its one launch takes.
++fn grouped(L: anytype, ws: [2]cuda.exl3.Weight) !projection.Proj {
++    if (@hasField(@TypeOf(L.*), "tools")) if (L.tools.mul1) |r| try r.reservePair(L.stream, ws);
++    return .{ .exl3_pair = ws };
+ }
+ 
+ test {
+diff --git a/zig/src/families/glm/cuda_mul1_test.zig b/zig/src/families/glm/cuda_mul1_test.zig
+index 7e5220b84..1a8129a45 100644
+--- a/zig/src/families/glm/cuda_mul1_test.zig
++++ b/zig/src/families/glm/cuda_mul1_test.zig
+@@ -81,6 +81,8 @@ fn runtime(d: *cuda.Driver) Runtime {
+     r.dense.lin.midm = false;
+     r.dense.lin.rot_in = Record.function(d, 1);
+     for (&r.dense.lin.fns) |*f| f.* = Record.function(d, 2);
++    r.dense.lin.rot_group = Record.function(d, 3);
++    for (&r.dense.lin.group) |*f| f.* = Record.function(d, 4);
+     return r;
+ }
+ 
+@@ -94,7 +96,7 @@ test "GLM EXL3: mul1 composed prompt and decode calls preserve all rows without
+     for (pair) |w| try r.reserve(s, w);
+     const before = Record.allocs;
+     var set: glue.Set = .{ .glue = undefined, .mul1 = &r };
+-    for ([_]usize{ 1, 17, 127, 128, 129, 257 }) |rows| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |prompt| {
++    for ([_]usize{ 17, 127, 128, 145, 273 }) |rows| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |prompt| {
+         set.prompt = prompt;
+         Record.elements = 0;
+         Record.copies = 0;
+@@ -122,7 +124,24 @@ test "GLM EXL3: mul1 composed prompt and decode calls preserve all rows without
+     try t.expectError(error.ShapeMismatch, projection.matmul(set, s, .{ .exl3_pair = pair }, 0, 4096, 0, 0, 1, 2047, 4096, false));
+ }
+ 
+-test "GLM-5.4 pack: kv_a runs its 640 stored outputs and writes 576; another padding is refused" {
++test "GLM EXL3: a chunk's lone row is read and written in place, whatever the row pitch" {
++    var d = driver();
++    const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x51) };
++    Record.stream = s.handle;
++    var r = runtime(&d);
++    defer r.deinit();
++    const w = weight(4096, 1536, 8);
++    try r.reserve(s, w);
++    for ([_][2]usize{ .{ 1, 0 }, .{ 129, 2 }, .{ 257, 4 } }) |c| { // rows, copies: two a full chunk, none for the last row
++        Record.copies = 0;
++        Record.elements = 0;
++        try r.run(s, w, 0x1000, 4104, 0x2000, 2048, c[0], false, false);
++        try t.expectEqual(c[0] * 1536, Record.elements);
++        try t.expectEqual(c[1], Record.copies);
++    }
++}
++
++test "GLM-5.4 pack: q_a and kv_a run as one launch to 16 rows, kv_a writing 576 of its 640; another padding is refused" {
+     var d = driver();
+     const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x51) };
+     Record.stream = s.handle;
+@@ -131,20 +150,30 @@ test "GLM-5.4 pack: kv_a runs its 640 stored outputs and writes 576; another pad
+     const pair = [_]cuda.exl3.Weight{ weight(6144, 2048, 8), weight(6144, 640, 8) };
+     for (pair) |w| try r.reserve(s, w);
+     const set: glue.Set = .{ .glue = undefined, .mul1 = &r };
+-    for ([_]usize{ 1, 129 }) |rows| {
++    // rows, launches, copies: apart without the group's scratch or past 16 rows, else one rotation and one projection
++    const Case = struct { rows: usize, grouped: bool, launches: usize, copies: usize };
++    for ([_]Case{
++        .{ .rows = 1, .grouped = false, .launches = 4, .copies = 1 },
++        .{ .rows = 1, .grouped = true, .launches = 2, .copies = 1 },
++        .{ .rows = 16, .grouped = true, .launches = 2, .copies = 2 },
++        .{ .rows = 17, .grouped = true, .launches = 4, .copies = 2 },
++    }) |c| {
++        if (c.grouped) try r.reservePair(s, pair);
++        const before = Record.allocs;
+         Record.copies = 0;
+-        Record.elements = 0;
+-        try projection.matmul(set, s, .{ .exl3_pair = pair }, 0x1000, 6144, 0x2000, 0, rows, 2624, 6144, false);
+-        const chunks = std.math.divCeil(usize, rows, 128) catch unreachable;
+-        try t.expectEqual(rows * 2688, Record.elements);
+-        try t.expectEqual(2 * chunks, Record.copies);
++        Record.launches = 0;
++        try projection.matmul(set, s, .{ .exl3_pair = pair }, 0x1000, 6144, 0x2000, 0, c.rows, 2624, 6144, false);
++        try t.expectEqual(c.launches, Record.launches);
++        try t.expectEqual(c.copies, Record.copies);
++        try t.expectEqual(before, Record.allocs);
+         const last = Record.copied[Record.copies - 1];
+         try t.expectEqual(@as(usize, 576 * 2), last.width);
+-        try t.expectEqual(@as(usize, 640 * 2), last.src_pitch);
+-        try t.expectEqual(@as(usize, 2624 * 2), last.dst_pitch);
+-        try t.expectEqual(@as(u64, 0x2000) + (2048 + (chunks - 1) * 128 * 2624) * 2, last.dst);
++        try t.expectEqual(@as(u64, 0x2000 + 2048 * 2), last.dst);
++        try t.expectEqual(c.rows, last.height);
++        if (c.rows > 1) try t.expectEqual(@as(usize, 640 * 2), last.src_pitch);
++        if (c.rows > 1) try t.expectEqual(@as(usize, 2624 * 2), last.dst_pitch);
+     }
+-    for ([_]usize{ 2048, 2560, 2689 }) |n|
++    for ([_]usize{ 2048, 2560, 2623, 2689 }) |n|
+         try t.expectError(error.ShapeMismatch, projection.matmul(set, s, .{ .exl3_pair = pair }, 0, 6144, 0, 0, 1, n, 6144, false));
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_prof.zig b/zig/src/families/glm/cuda_prof.zig
+index 42636f979..353b20b7f 100644
+--- a/zig/src/families/glm/cuda_prof.zig
++++ b/zig/src/families/glm/cuda_prof.zig
+@@ -3,9 +3,9 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ pub const prompt_trace = @import("cuda_prompt_trace.zig");
+ 
+-pub const Section = enum { gate, embed, kda, mla, gather_a, dense, router, routed, shared, gather_b, head, draw, mtp, commit };
+-const names = [_][]const u8{ "gate", "embed", "kda", "mla", "gather_a", "dense", "router", "routed", "shared", "gather_b", "head", "draw", "mtp", "commit" };
+-const max_marks = 512;
++pub const Section = enum { gate, embed, kda, mla, gather_a, dense, router, routed, shared, gather_b, head, draw, mtp, commit, project, attend };
++const names = [_][]const u8{ "gate", "embed", "kda", "mla", "gather_a", "dense", "router", "routed", "shared", "gather_b", "head", "draw", "mtp", "commit", "project", "attend" };
++pub const max_marks = 1024; // GLM-5.4: six a layer run, 106 runs
+ 
+ pub const Prof = struct {
+     d: *const cuda.Driver,
+@@ -153,13 +153,13 @@ test "a profiler whose first, middle or last event fails destroys the events it
+     }
+ }
+ 
+-test "a profiler destroys all 513 of its events" {
++test "a profiler destroys every one of its events" {
+     var d: cuda.Driver = undefined;
+     d.api.cuEventCreate = Counted.create;
+     d.api.cuEventDestroy_v2 = Counted.destroy;
+     Counted.live = 0;
+     const p = try Prof.init(&d, std.testing.io);
+-    try std.testing.expectEqual(@as(usize, 513), Counted.live);
++    try std.testing.expectEqual(@as(usize, max_marks + 1), Counted.live);
+     p.deinit();
+     try std.testing.expectEqual(@as(usize, 0), Counted.live);
+ }
+diff --git a/zig/src/families/glm/cuda_proj.zig b/zig/src/families/glm/cuda_proj.zig
+index 89dcb5ceb..1b3ca5371 100644
+--- a/zig/src/families/glm/cuda_proj.zig
++++ b/zig/src/families/glm/cuda_proj.zig
+@@ -31,8 +31,7 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
+             const rest = n - p[0].n; // the second's outputs, stored padded to whole 128-blocks (kv_a: 576 of 640)
+             if (rest % 64 != 0 or std.mem.alignForward(usize, rest, 128) != p[1].n) return error.ShapeMismatch;
+             const r = set.mul1 orelse return error.FormatNotLoaded;
+-            try r.run(stream, p[0], x, x_stride, out, n, m, wide, set.prompt);
+-            return r.runFirst(stream, p[1], x, x_stride, out + @as(usize, p[0].n) * (if (wide) @as(usize, 4) else 2), n, m, wide, set.prompt, rest);
++            return r.runPair(stream, p, x, x_stride, out, n, m, wide, set.prompt, rest);
+         },
+         .bf16 => |p| return b16.matmul(set, stream, x, x_stride, p, out, part, m, n, k, wide),
+         .fp8g, .mxfp8 => |q| {
+diff --git a/zig/src/families/glm/cuda_prompt_trace_test.zig b/zig/src/families/glm/cuda_prompt_trace_test.zig
+index 443ba8373..a464850ed 100644
+--- a/zig/src/families/glm/cuda_prompt_trace_test.zig
++++ b/zig/src/families/glm/cuda_prompt_trace_test.zig
+@@ -9,8 +9,8 @@ const Fake = struct {
+     var live: usize = 0;
+     var fail: usize = std.math.maxInt(usize);
+     var bad_elapsed = false;
+-    var times: [4096]f32 = undefined;
+-    var streams: [4096]usize = undefined;
++    var times: [8192]f32 = undefined;
++    var streams: [8192]usize = undefined;
+     var clocks: [3]f32 = .{ 0, 0, 0 };
+     var records: usize = 0;
+     var syncs: usize = 0;
+@@ -199,7 +199,7 @@ test "GLM prompt profile: four startup traces create no events for prompts after
+     }
+     try t.expectEqual(@as(usize, 5104), prof.Prof.promptCapacity(45, 3));
+     try t.expectEqual(@as(usize, 10208), 2 * prof.Prof.promptCapacity(45, 3));
+-    try t.expectEqual(@as(usize, 4 * (513 + 2 * 64)), Fake.count);
++    try t.expectEqual(@as(usize, 4 * (prof.max_marks + 1 + 2 * 64)), Fake.count);
+     const created = Fake.count;
+     Fake.fail = created;
+     const widths = [_]usize{ 64, 256, 1024, 2048 };
+-- 
+2.53.0
+
