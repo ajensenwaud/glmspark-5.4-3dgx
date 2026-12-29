@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fetch a Hugging Face repo at a pinned revision with curl only, JOBS files in parallel (default 4), resumable.
 # Files over 2 GiB download as SEGS byte ranges in parallel (default 8): one stream is slow on a home link.
-# Each LFS file is checked against the Hub's sha256 before it is kept. INCLUDE (a regex) limits the files.
+# Every file is checked against the Hub's hash before it is kept, and one already here is kept only if it still matches.
+# INCLUDE (a regex) limits the files.
 # Prints "DONE have/n files" last; exits non-zero if any file is missing.
 # Stop a running fetch by killing its whole session (kill -- -<sid>), or the per-file loops start new curls.
 # Usage: [INCLUDE=regex] [JOBS=n] [SEGS=n] fetch_hf_pinned.sh <repo> <revision> <dest dir>
@@ -15,11 +16,19 @@ repo, rev, inc = sys.argv[1:4]
 for x in json.load(open(".tree.json")):
     if x["type"] == "file" and re.search(inc, x["path"]):
         lfs = x.get("lfs", {})
-        print(x["path"], lfs.get("oid", "-"), f"https://huggingface.co/{repo}/resolve/{rev}/{x['path']}",
+        print(x["path"], lfs.get("oid") or x["oid"], f"https://huggingface.co/{repo}/resolve/{rev}/{x['path']}",
               lfs.get("size", x.get("size", 0)))
 EOF
 
 fsize() { [ -f "$1" ] && stat -c %s "$1" || echo 0; }
+
+# Whether a file has the size and hash the Hub lists: sha256 for LFS files, git's blob hash (40 characters) for the rest.
+same() {
+  local file=$1 oid=$2 size=$3 sum
+  [ -f "$file" ] && [ "$(fsize "$file")" -eq "$size" ] || return 1
+  if [ ${#oid} -eq 64 ]; then sum=$(sha256sum "$file"); else sum=$({ printf 'blob %s\0' "$size"; cat "$file"; } | sha1sum); fi
+  [ "${sum%% *}" = "$oid" ]
+}
 
 # One byte range [a, b] into its own file, resumed by asking for the bytes it lacks.
 # No curl --retry: with -C - it resumes from a stale offset and corrupts the file.
@@ -35,8 +44,10 @@ seg() {
 }
 
 fetch() {
-  local path=$1 oid=$2 url=$3 size=${4:-0}
-  [ -f "$path" ] && { echo "have $path"; return 0; }
+  local path=$1 oid=$2 url=$3 size=$4
+  same "$path" "$oid" "$size" && { echo "have $path"; return 0; }
+  [ -f "$path" ] && { echo "changed $path"; rm -f "$path"; } # another revision's
+  [ "$(fsize "$path.part")" -lt "$size" ] || same "$path.part" "$oid" "$size" || rm -f "$path.part"
   mkdir -p "$(dirname "$path")"
   if [ "$size" -gt "${SEG_MIN:-$((2 * 1024 ** 3))}" ] && [ "$SEGS" -gt 1 ]; then
     # Segments start where .part ends, so a rerun with the same .part and SEGS resumes the same segments.
@@ -51,14 +62,14 @@ fetch() {
     [ "$ok" = 1 ] || { echo "segments incomplete $path"; return 1; }
     for i in $(seq 0 $((SEGS - 1))); do [ -f "$path.seg$i" ] && cat "$path.seg$i" >> "$path.part" && rm -f "$path.seg$i"; done
   else
-    for try in $(seq 1 20); do curl -sfL -C - -o "$path.part" "$url" && break; echo "retry $try $path"; sleep 10; done
+    same "$path.part" "$oid" "$size" || for try in $(seq 1 20); do curl -sfL -C - -o "$path.part" "$url" && break; echo "retry $try $path"; sleep 10; done
   fi
-  if [ "$oid" != "-" ] && [ "$(sha256sum "$path.part" | cut -d' ' -f1)" != "$oid" ]; then
-    echo "BAD sha256 $path"; rm -f "$path.part"; return 1
+  if ! same "$path.part" "$oid" "$size"; then
+    echo "BAD hash $path"; rm -f "$path.part"; return 1
   fi
   mv "$path.part" "$path"; echo "ok $path"
 }
-export -f fsize seg fetch
+export -f fsize same seg fetch
 xargs -P "$JOBS" -L 1 bash -c 'fetch "$@"' _ < .list || true
 n=$(wc -l < .list); have=0
 while read -r p _; do [ -f "$p" ] && have=$((have + 1)); done < .list
