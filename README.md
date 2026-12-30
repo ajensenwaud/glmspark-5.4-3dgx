@@ -13,7 +13,8 @@ What you need:
 - SSH keys from the first Spark to the other two, also over the cables
 - About 260 GB of free disk on each
 
-Ports: 8888 (API, on the first Spark), 29583 and 29601 to 29608 (between the Sparks).
+Ports: 8888 (API, on the first Spark). Between the Sparks, allow all traffic: they use 29583, 29584 and 29601 to 29608,
+and NCCL picks more ports itself.
 
 Copy `scripts/local.sh.example` to `scripts/local.sh` and set `RANK_HOSTS` and `BOOT_IF`. Then, on the first Spark:
 ```bash
